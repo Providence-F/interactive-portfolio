@@ -886,14 +886,23 @@ export const StreetSignCanvas: React.FC<StreetSignCanvasProps> = (props) => {
       },
     };
 
-    // Fast world-space Box3 pre-cull for raycasting (`raycastTargets`) so cursor sweep never tests triangles of non-intersected signs!
+    // Fast world-space Box3 pre-cull for raycasting (`raycastTargets`) using cached geometry.boundingBox (8 corners, ZERO per-frame vertex walk!)
     const cullBox = new THREE.Box3();
     const cullCandidates: THREE.Object3D[] = [];
     const fastRaycastSigns = (): THREE.Intersection | undefined => {
       cullCandidates.length = 0;
       for (let i = 0; i < raycastTargets.length; i++) {
-        const obj = raycastTargets[i];
-        cullBox.setFromObject(obj);
+        const obj = raycastTargets[i] as THREE.Mesh;
+        if (obj.geometry) {
+          if (!obj.geometry.boundingBox) obj.geometry.computeBoundingBox();
+          if (obj.geometry.boundingBox) {
+            cullBox.copy(obj.geometry.boundingBox).applyMatrix4(obj.matrixWorld);
+          } else {
+            cullBox.setFromObject(obj);
+          }
+        } else {
+          cullBox.setFromObject(obj);
+        }
         if (raycaster.ray.intersectsBox(cullBox)) {
           cullCandidates.push(obj);
         }
@@ -1403,15 +1412,16 @@ export const StreetSignCanvas: React.FC<StreetSignCanvasProps> = (props) => {
     };
 
     const boxCorner = new THREE.Vector3();
-    const projectScreenBox = (obj: THREE.Object3D, padPx = 8): ScreenBox => {
-      tmpBox.setFromObject(obj);
-      const mn = tmpBox.min;
-      const mx = tmpBox.max;
+    const rootLocalBox = new THREE.Box3();
+    let rootLocalBoxReady = false;
+    const projectBoxCorners = (mn: THREE.Vector3, mx: THREE.Vector3, worldMat: THREE.Matrix4 | null, padPx: number): ScreenBox => {
       let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
       for (let ix = 0; ix < 2; ix++) {
         for (let iy = 0; iy < 2; iy++) {
           for (let iz = 0; iz < 2; iz++) {
-            boxCorner.set(ix ? mx.x : mn.x, iy ? mx.y : mn.y, iz ? mx.z : mn.z).project(camera);
+            boxCorner.set(ix ? mx.x : mn.x, iy ? mx.y : mn.y, iz ? mx.z : mn.z);
+            if (worldMat) boxCorner.applyMatrix4(worldMat);
+            boxCorner.project(camera);
             const sx = ((boxCorner.x + 1) * 0.5) * vpW;
             const sy = ((1 - boxCorner.y) * 0.5) * vpH;
             if (sx < minX) minX = sx;
@@ -1422,6 +1432,20 @@ export const StreetSignCanvas: React.FC<StreetSignCanvasProps> = (props) => {
         }
       }
       return { x: minX - padPx, y: minY - padPx, w: Math.max(12, maxX - minX + padPx * 2), h: Math.max(12, maxY - minY + padPx * 2) };
+    };
+    const projectScreenBox = (obj: THREE.Object3D, padPx = 8): ScreenBox => {
+      tmpBox.setFromObject(obj);
+      return projectBoxCorners(tmpBox.min, tmpBox.max, null, padPx);
+    };
+    const projectRootScissorBox = (padPx = 64): ScreenBox => {
+      if (!rootLocalBoxReady) {
+        // Compute local-space root AABB once at rest (with generous margin for arm swing/drag), avoiding 80k-vertex walk every frame!
+        const prevMat = root.matrixWorld.clone();
+        const invRoot = prevMat.clone().invert();
+        rootLocalBox.setFromObject(root).applyMatrix4(invRoot).expandByScalar(0.55);
+        rootLocalBoxReady = true;
+      }
+      return projectBoxCorners(rootLocalBox.min, rootLocalBox.max, root.matrixWorld, padPx);
     };
 
     const liveWindows: [number, number, number, number][] = [
@@ -1918,6 +1942,9 @@ export const StreetSignCanvas: React.FC<StreetSignCanvasProps> = (props) => {
       }
 
       if (camZoom.hasTarget) {
+        const prevStrength = camZoom.strength;
+        const prevParX = camZoom.parallax.x;
+        const prevParY = camZoom.parallax.y;
         const targetStrength = isWorkOpenCam ? 1.85 : isWorkPressCam ? 1.25 : focusKey !== null ? 1.0 : 0.0;
         let targetParX = 0;
         let targetParY = 0;
@@ -1928,20 +1955,35 @@ export const StreetSignCanvas: React.FC<StreetSignCanvasProps> = (props) => {
             camZoom.anchorNdc.set(tmpProj.x, tmpProj.y);
             camZoom.hasAnchor = true;
           }
-          if (switchedSign) camZoom.clampAnchor = true;
-          if (camZoom.clampAnchor) {
-            camZoom.anchorNdc.x = THREE.MathUtils.clamp(camZoom.anchorNdc.x, pointerNdc.x - 0.1, pointerNdc.x + 0.1);
-            camZoom.anchorNdc.y = THREE.MathUtils.clamp(camZoom.anchorNdc.y, pointerNdc.y - 0.1, pointerNdc.y + 0.1);
+          if (tooltipGrabbed()) {
+            // Hold camera framing steady while user actively drags cards inside Socials popover!
+            targetParX = camZoom.parallax.x;
+            targetParY = camZoom.parallax.y;
+          } else {
+            if (switchedSign) camZoom.clampAnchor = true;
+            if (camZoom.clampAnchor) {
+              camZoom.anchorNdc.x = THREE.MathUtils.clamp(camZoom.anchorNdc.x, pointerNdc.x - 0.1, pointerNdc.x + 0.1);
+              camZoom.anchorNdc.y = THREE.MathUtils.clamp(camZoom.anchorNdc.y, pointerNdc.y - 0.1, pointerNdc.y + 0.1);
+            }
+            targetParX = THREE.MathUtils.clamp((pointerNdc.x - camZoom.anchorNdc.x) / 0.1, -1, 1);
+            targetParY = THREE.MathUtils.clamp((pointerNdc.y - camZoom.anchorNdc.y) / 0.1, -1, 1);
           }
-          targetParX = THREE.MathUtils.clamp((pointerNdc.x - camZoom.anchorNdc.x) / 0.1, -1, 1);
-          targetParY = THREE.MathUtils.clamp((pointerNdc.y - camZoom.anchorNdc.y) / 0.1, -1, 1);
         }
 
         const strengthTau = isWorkOpenCam ? 0.72 * 0.8 : isWorkPressCam ? 0.55 * 0.8 : 0.8;
-        camZoom.strength += (targetStrength - camZoom.strength) * expApproach(strengthTau, dt);
+        const nextStrength = camZoom.strength + (targetStrength - camZoom.strength) * expApproach(strengthTau, dt);
+        camZoom.strength = Math.abs(targetStrength - nextStrength) < 1e-4 ? targetStrength : nextStrength;
         const followAlpha = expApproach(0.99, dt);
-        camZoom.parallax.x += (targetParX - camZoom.parallax.x) * followAlpha;
-        camZoom.parallax.y += (targetParY - camZoom.parallax.y) * followAlpha;
+        const nextParX = camZoom.parallax.x + (targetParX - camZoom.parallax.x) * followAlpha;
+        const nextParY = camZoom.parallax.y + (targetParY - camZoom.parallax.y) * followAlpha;
+        camZoom.parallax.x = Math.abs(targetParX - nextParX) < 1e-4 ? targetParX : nextParX;
+        camZoom.parallax.y = Math.abs(targetParY - nextParY) < 1e-4 ? targetParY : nextParY;
+
+        const camMoved =
+          Math.abs(camZoom.strength - prevStrength) > 1e-5 ||
+          Math.abs(camZoom.parallax.x - prevParX) > 1e-5 ||
+          Math.abs(camZoom.parallax.y - prevParY) > 1e-5 ||
+          camZoom.targetVel.lengthSq() > 1e-8;
 
         const settled =
           targetStrength === 0 &&
@@ -1960,6 +2002,7 @@ export const StreetSignCanvas: React.FC<StreetSignCanvasProps> = (props) => {
           camera.near = baseNear;
           camera.far = baseFar;
           camera.updateProjectionMatrix();
+          frameNeedsRender = true;
         } else {
           const j = THREE.MathUtils.degToRad(1.9) * camZoom.strength;
           camUp.set(0, 1, 0).applyQuaternion(camera.quaternion);
@@ -1981,7 +2024,7 @@ export const StreetSignCanvas: React.FC<StreetSignCanvasProps> = (props) => {
           camera.near = Math.max(0.05, dist - 25);
           camera.far = dist + 25;
           camera.updateProjectionMatrix();
-          frameNeedsRender = true;
+          if (camMoved) frameNeedsRender = true;
         }
       }
 
@@ -2208,13 +2251,18 @@ export const StreetSignCanvas: React.FC<StreetSignCanvasProps> = (props) => {
             frameNeedsRender = true;
           }
         } else if (workPhys.mode !== 'returning' || mascotRig.lastFingerprint === '') {
-          stepMascotRig(mascotRig, dt, now, mascotPhys.speed);
-          const faceFp = getMascotFaceFingerprint(mascotRig, now);
-          if (faceFp !== mascotRig.lastFingerprint) {
-            mascotRig.lastFingerprint = faceFp;
-            drawLiveMascotMark(live.mascotFace.ctx, 512, 548, mascotRig, now);
-            live.mascotFace.tex.needsUpdate = true;
-            frameNeedsRender = true;
+          // Verbatim `3_ifbp_bopq9q.js @ 241886`: pause background mascot 60fps canvas redraw/upload when another tooltip (e.g. Socials) is open!
+          const otherTooltipOpen = curActiveMod !== null && curActiveMod !== 'mascot';
+          const mascotActive = mascotPhys.flipping || Math.abs(mascotPhys.speed) > 0.05 || mascotRig.dizzyActive;
+          if (!otherTooltipOpen || mascotActive || mascotRig.lastFingerprint === '') {
+            stepMascotRig(mascotRig, dt, now, mascotPhys.speed);
+            const faceFp = getMascotFaceFingerprint(mascotRig, now);
+            if (faceFp !== mascotRig.lastFingerprint) {
+              mascotRig.lastFingerprint = faceFp;
+              drawLiveMascotMark(live.mascotFace.ctx, 512, 548, mascotRig, now);
+              live.mascotFace.tex.needsUpdate = true;
+              frameNeedsRender = true;
+            }
           }
         }
       }
@@ -2357,8 +2405,8 @@ export const StreetSignCanvas: React.FC<StreetSignCanvasProps> = (props) => {
       }
 
       // --- 11. VERBATIM PURE-GPU LED LAMP PIPELINE (`lampCells` -> `lampDots` -> `blur` -> `lampComposite`: ZERO getImageData!) ---
-      // Pause live LED baking during Work open/return transitions (`workPhys.mode !== 'idle'`) for 0ms main-thread contention!
-      if (!p.workOpen && workPhys.mode === 'idle') {
+      // Pause live LED baking during Work open/return transitions (`workPhys.mode !== 'idle'`) or active tooltip drag (`tooltipGrabbed()`)!
+      if (!p.workOpen && workPhys.mode === 'idle' && !tooltipGrabbed()) {
         // Verbatim `3_ifbp_bopq9q.js @ 220949`: true wall-clock 0.5 Hz colon blink (`getSeconds() % 2 === 0`, 1s on / 1s off!)
         const colonOn = new Date().getSeconds() % 2 === 0;
         const clockKey = `${p.weather.timeString}|${colonOn ? 1 : 0}`;
@@ -2369,7 +2417,10 @@ export const StreetSignCanvas: React.FC<StreetSignCanvasProps> = (props) => {
           frameNeedsRender = true;
         }
 
-        const weatherStep = Math.floor(now * 10);
+        // Verbatim `3_ifbp_bopq9q.js @ 229552`: halve background lamp bake rate when a non-status popover (e.g. Socials) is open!
+        const lampBgThrottle = curActiveMod !== null && !isTraffic ? 0.5 : 1.0;
+
+        const weatherStep = Math.floor(now * 10 * lampBgThrottle);
         if (weatherStep !== lastWeatherStep) {
           lastWeatherStep = weatherStep;
           drawWeatherMask(gpuWeatherLamp.maskCtx, 256, 256, loadedSvgs, now, p.weather.condition);
@@ -2379,7 +2430,7 @@ export const StreetSignCanvas: React.FC<StreetSignCanvasProps> = (props) => {
 
         // Verbatim: hover never kills the music marquee; only active preview playback switches to equalizer bars!
         const mLevel: 0 | 1 | 2 = p.musicPlaying ? 2 : 0;
-        const musicStep = Math.floor(now * 18);
+        const musicStep = Math.floor(now * 18 * lampBgThrottle);
         if (musicStep !== lastMusicStep) {
           lastMusicStep = musicStep;
           drawMusicMask(gpuMusicLamp.maskCtx, 380, 380, now, p.config.music.marqueeText, mLevel);
@@ -2394,13 +2445,13 @@ export const StreetSignCanvas: React.FC<StreetSignCanvasProps> = (props) => {
           casterMatrices[i].copy(casterObjects[i].matrixWorld).invert();
         }
 
-        // Dynamic Scissor Rect (`tt`/`tr` architecture): projects `root` bounding box + 64px margin + union with prev frame,
+        // Dynamic Scissor Rect (`tt`/`tr` architecture): uses cached 8-corner `rootLocalBox` (ZERO 80k-vertex traversal per frame!),
         // NEVER clips `Socials` arrow tip at 16:10 / 1200px while still cutting 4× MSAA bandwidth by ~2×!
         const isWideNow = vpW >= 1200 || (vpW >= 1024 && vpW > vpH);
         const useDynamicScissor = p.introDone && isWideNow && !p.workOpen && dbSize.x > 100 && dbSize.y > 100;
         let scX = 0;
         if (useDynamicScissor) {
-          const rootBox = projectScreenBox(root, 64);
+          const rootBox = projectRootScissorBox(64);
           const curLeftPx = Math.max(0, Math.floor((rootBox.x / Math.max(vpW, 1)) * dbSize.x));
           scX = Math.min(curLeftPx, prevScissorX);
           prevScissorX = curLeftPx;
@@ -2410,7 +2461,7 @@ export const StreetSignCanvas: React.FC<StreetSignCanvasProps> = (props) => {
         const scW = dbSize.x - scX;
         const scH = dbSize.y;
 
-        // Verbatim `3_ifbp_bopq9q.js` `eG`: render 3D into 4× MSAA FBO, resolve, then hardware `gl.blitFramebuffer(..., NEAREST)` 1:1 copy!
+        // Verbatim `3_ifbp_bopq9q.js` `eG`: render 3D into 4× MSAA FBO, resolve, hardware `gl.blitFramebuffer(..., NEAREST)`, then invalidate!
         renderer.setRenderTarget(msaaTarget);
         if (useDynamicScissor && scX > 0) {
           if (!wasScissored) {
@@ -2435,6 +2486,7 @@ export const StreetSignCanvas: React.FC<StreetSignCanvasProps> = (props) => {
           gl2.bindFramebuffer(gl2.READ_FRAMEBUFFER, rtProps.__webglFramebuffer);
           gl2.bindFramebuffer(gl2.DRAW_FRAMEBUFFER, null);
           gl2.blitFramebuffer(scX, 0, dbSize.x, scH, scX, 0, dbSize.x, scH, gl2.COLOR_BUFFER_BIT, gl2.NEAREST);
+          gl2.invalidateFramebuffer(gl2.READ_FRAMEBUFFER, [gl2.COLOR_ATTACHMENT0, gl2.DEPTH_STENCIL_ATTACHMENT]);
           gl2.bindFramebuffer(gl2.READ_FRAMEBUFFER, null);
           renderer.state.bindFramebuffer(gl2.FRAMEBUFFER, null);
         } else {

@@ -1,12 +1,15 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { animate, AnimatePresence, motion, useMotionValue, useReducedMotion } from 'framer-motion';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { animate, AnimatePresence, motion, MotionValue, useMotionValue, useReducedMotion, useTransform } from 'framer-motion';
 import { ArrowUpRight, Check, Copy, Mail, Volume2, VolumeX } from 'lucide-react';
 import { PortfolioConfig, SocialItem } from '../../config/portfolio';
 import { LiveWeatherState } from '../../hooks/useWeather';
-import { useGone, useTooltipBlur } from '../../hooks/useTooltipBlur';
+import { sigmaFor, useGone, useTooltipBlur } from '../../hooks/useTooltipBlur';
+import { generateSquirclePath } from '../../lib/lisseSquircle';
 import { soundEngine } from '../../lib/sound';
 import { pubUrl } from '../../lib/assetUrl';
 import {
+  getOnTooltip,
   getWorkRect,
   grabTooltip,
   leaveTooltip,
@@ -17,6 +20,7 @@ import {
   pointerOnTooltip,
   pointTooltip,
   registerTooltipElement,
+  subscribeOnTooltip,
   tooltipAnchors,
   tooltipPointer,
   TooltipRect,
@@ -84,21 +88,32 @@ const PlatformIcon: React.FC<{ id: SocialItem['id']; className?: string }> = ({ 
 function rubberBand(raw: number, reach: number, resist: number): number {
   const abs = Math.abs(raw);
   if (abs === 0 || reach <= 0) return 0;
-  return Math.sign(raw) * ((abs * resist * reach) / (abs * resist + reach));
+  return Math.sign(raw) * (1 - 1 / ((abs * resist) / reach + 1)) * reach;
 }
 
-function solveCubicBezier(p1x: number, p1y: number, p2x: number, p2y: number, t: number): number {
-  const x = Math.max(0, Math.min(1, t));
-  let lo = 0;
-  let hi = 1;
-  for (let i = 0; i < 16; i++) {
-    const m = (lo + hi) * 0.5;
-    const xm = 3 * (1 - m) * (1 - m) * m * p1x + 3 * (1 - m) * m * m * p2x + m * m * m;
-    if (xm < x) lo = m;
-    else hi = m;
+function invRubberBand(val: number, reach: number, resist: number): number {
+  const abs = Math.min(Math.abs(val), 0.999 * reach);
+  if (abs === 0 || reach <= 0) return 0;
+  return (Math.sign(val) * abs * reach) / ((reach - abs) * resist);
+}
+
+function tanhCap(val: number, max: number): number {
+  return max <= 0 ? 0 : max * Math.tanh(val / max);
+}
+
+let cachedMotionBlurSupport: boolean | undefined;
+function supportsMotionBlur(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  if (cachedMotionBlurSupport !== undefined) return cachedMotionBlurSupport;
+  const nav = navigator as Navigator & { userAgentData?: { brands?: { brand: string }[] } };
+  const brands = nav.userAgentData?.brands;
+  if (brands && brands.length > 0) {
+    cachedMotionBlurSupport = brands.some(({ brand }) => /Chrom(e|ium)/i.test(brand));
+    return cachedMotionBlurSupport;
   }
-  const u = (lo + hi) * 0.5;
-  return 3 * (1 - u) * (1 - u) * u * p1y + 3 * (1 - u) * u * u * p2y + u * u * u;
+  const ua = navigator.userAgent;
+  cachedMotionBlurSupport = /Chrom(e|ium)\//.test(ua) && !/Firefox\//.test(ua);
+  return cachedMotionBlurSupport;
 }
 
 const smoothstep01 = (e: number) => {
@@ -106,14 +121,1045 @@ const smoothstep01 = (e: number) => {
   return c * c * (3 - 2 * c);
 };
 
+const clamp01 = (e: number) => Math.max(0, Math.min(1, e));
 const modWrap = (i: number, n: number) => ((i % n) + n) % n;
 const DECK_OFFSETS = [-2, -1, 0, 1, 2];
+const TICKER_TICKS = Array.from({ length: 31 }, (_, i) => i - 15);
+
+// Verbatim `1hgx7fe7_wcp5.js` `profiles.cards` parameters
+const CARDS_CFG = {
+  top: 100,
+  width: 275,
+  radius: 28,
+  spacing: 89,
+  depth: 176,
+  perspective: 2400,
+  eye: 86,
+  drop: 20,
+  shade: 1,
+  tilt: -50,
+  swing: 0,
+  turn: { duration: 0.95, ease: [0.64, 0.04, 0, 1] as [number, number, number, number] },
+  drag: 140,
+  follow: 0.06,
+  reach: 0.25,
+  glide: { type: 'spring' as const, stiffness: 110, damping: 21, mass: 1 },
+  stretch: { reach: 40, resist: 0.55, back: { type: 'spring' as const, stiffness: 400, damping: 30, mass: 1 } },
+  pull: { reach: 14, resist: 0.12 },
+  shadow: { x: 0, y: 34, blur: 79, spread: 39, strength: 1 },
+};
+
+const TICKER_ENTER_SPRING = { type: 'spring' as const, visualDuration: 0.3, bounce: 0.14 };
+const TICKER_EXIT_EASE = { duration: 0.5, ease: [0.22, 1, 0.36, 1] as [number, number, number, number] };
+const COPIED_MORPH_EASE = { duration: 0.45, ease: [0.22, 1, 0.36, 1] as [number, number, number, number] };
+
+const squircleClipCache = new Map<string, string>();
+function useElementSquircle(ref: React.RefObject<HTMLElement | null>, radius: number, smoothing = 0.6) {
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    let lastW = -1;
+    let lastH = -1;
+    const apply = (w: number, h: number) => {
+      if (w <= 0 || h <= 0 || (Math.abs(w - lastW) < 0.01 && Math.abs(h - lastH) < 0.01)) return;
+      lastW = w;
+      lastH = h;
+      const key = `${w.toFixed(2)}:${h.toFixed(2)}:${radius}:${smoothing}`;
+      let clip = squircleClipCache.get(key);
+      if (clip === undefined) {
+        clip = `path("${generateSquirclePath(w, h, { radius, smoothing })}")`;
+        if (squircleClipCache.size >= 512) squircleClipCache.clear();
+        squircleClipCache.set(key, clip);
+      }
+      el.style.setProperty('clip-path', clip);
+    };
+    const cs = getComputedStyle(el);
+    apply(parseFloat(cs.width), parseFloat(cs.height));
+    const ro = new ResizeObserver(([entry]) => {
+      const box = entry.borderBoxSize?.[0];
+      if (box) apply(box.inlineSize, box.blockSize);
+    });
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      el.style.removeProperty('clip-path');
+    };
+  }, [ref, radius, smoothing]);
+}
+
+function useProfileCycle(count: number, everySec: number, shown: boolean, gone: boolean) {
+  const [state, setState] = useState({ shows: shown ? 1 : 0, step: 0, set: 0 });
+  const prevShownRef = useRef(shown);
+
+  useEffect(() => {
+    const opening = shown && !prevShownRef.current;
+    prevShownRef.current = shown;
+    if ((gone && !shown) || opening) {
+      const raf = requestAnimationFrame(() => {
+        setState((prev) => (prev.step === 0 ? prev : { ...prev, shows: prev.shows + 1, step: 0 }));
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+  }, [shown, gone]);
+
+  useEffect(() => {
+    let timer: number | undefined;
+    if (!shown || count < 2) return;
+    const sync = () => {
+      if (getOnTooltip()) {
+        if (timer !== undefined) {
+          window.clearInterval(timer);
+          timer = undefined;
+        }
+      } else if (timer === undefined) {
+        timer = window.setInterval(() => {
+          setState((prev) => ({ ...prev, step: prev.step + 1 }));
+        }, everySec * 1000);
+      }
+    };
+    sync();
+    const unsub = subscribeOnTooltip(sync);
+    return () => {
+      unsub();
+      if (timer !== undefined) window.clearInterval(timer);
+    };
+  }, [count, everySec, shown, state.set]);
+
+  const go = useCallback((nextStep: number) => {
+    setState((prev) => ({ ...prev, step: nextStep, set: prev.set + 1 }));
+  }, []);
+
+  return { step: state.step, shows: state.shows, go };
+}
+
+const SocialCardFace: React.FC<{ item: SocialItem; profileName: string }> = React.memo(({ item, profileName }) => {
+  const isDemo = Boolean(item.useDemoAssets);
+  if (item.id === 'x') {
+    return (
+      <div className="font-inter flex h-[214px] w-full flex-col overflow-hidden bg-[#0B0B0D] text-white ring-1 ring-white/10">
+        <div className="relative h-[78px] w-full shrink-0 overflow-hidden bg-[#18181b]">
+          {isDemo ? (
+            <img src={pubUrl('/tooltips/x/banner.jpg')} alt="" draggable={false} className="h-full w-full object-cover" />
+          ) : (
+            <div className="h-full w-full bg-gradient-to-br from-zinc-700 to-zinc-900" />
+          )}
+        </div>
+        <div className="relative flex-1 px-3.5 pb-3 pt-1">
+          {isDemo ? (
+            <img
+              src={pubUrl('/tooltips/x/avatar.jpg')}
+              alt={profileName}
+              draggable={false}
+              className="absolute -top-7 left-3.5 h-[52px] w-[52px] rounded-full object-cover ring-[3px] ring-[#0B0B0D]"
+            />
+          ) : (
+            <div className="absolute -top-7 left-3.5 flex h-[52px] w-[52px] items-center justify-center rounded-full bg-zinc-800 text-[15px] font-semibold text-zinc-300 ring-[3px] ring-[#0B0B0D]">
+              {profileName.slice(0, 1)}
+            </div>
+          )}
+          <div className="flex justify-end gap-1.5 pt-1">
+            <span className="flex h-6 w-6 items-center justify-center rounded-full border border-white/15">
+              <img src={pubUrl('/tooltips/x/notify.svg')} alt="" className="h-3.5 w-3.5 opacity-85" />
+            </span>
+            <span className="flex h-6 w-6 items-center justify-center rounded-full border border-white/15">
+              <img src={pubUrl('/tooltips/x/share.svg')} alt="" className="h-3.5 w-3.5 opacity-85" />
+            </span>
+          </div>
+          <div className="mt-1.5 flex items-center gap-1 text-[13.5px] font-bold leading-tight">
+            <span>{profileName}</span>
+            <img src={pubUrl('/tooltips/x/verified.svg')} alt="" className="h-3.5 w-3.5" />
+            {isDemo && <img src={pubUrl('/tooltips/x/affiliate.jpg')} alt="" className="h-3.5 w-3.5 rounded-[3px] object-cover" />}
+          </div>
+          <div className="text-[11px] text-[#71767b]">{item.handle}</div>
+          <div className="mt-1.5 line-clamp-2 text-[10.5px] leading-[1.32] text-[#e7e9ea]">{item.bio}</div>
+          <div className="mt-1.5 flex items-center gap-2.5 text-[9.5px] text-[#71767b]">
+            <span className="inline-flex items-center gap-1">
+              <img src={pubUrl('/tooltips/x/briefcase.svg')} alt="" className="h-2.5 w-2.5 opacity-70" />
+              Design
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <img src={pubUrl('/tooltips/x/joined.svg')} alt="" className="h-2.5 w-2.5 opacity-70" />
+              Joined 2020
+            </span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (item.id === 'email') {
+    const em = item.emailPreview!;
+    return (
+      <div className="font-inter flex h-[214px] w-full flex-col overflow-hidden bg-[#141416] px-4 py-3 text-white ring-1 ring-white/10">
+        <div className="flex items-center justify-between">
+          <img src={pubUrl('/tooltips/mail/close.png')} alt="" draggable={false} className="h-6 w-6 rounded-full object-contain" />
+          <div className="flex items-center gap-2">
+            <img src={pubUrl('/tooltips/mail/bell.svg')} alt="" draggable={false} className="h-3.5 w-3.5 opacity-60" />
+            <img src={pubUrl('/tooltips/mail/send.png')} alt="" draggable={false} className="h-6 w-6 rounded-full object-contain" />
+          </div>
+        </div>
+        <div className="mt-2.5 truncate text-[15px] font-semibold tracking-tight text-white">{em.subject}</div>
+        <div className="mt-2 space-y-1 border-b border-white/10 pb-2 text-[10.5px] text-zinc-400">
+          <div>
+            To: <span className="text-[#38bdf8]">{em.to}</span>
+          </div>
+          <div className="truncate">Cc/Bcc, From: {em.from}</div>
+          <div className="truncate">
+            Subject: <span className="text-zinc-200">{em.subject}</span>
+          </div>
+        </div>
+        <div className="mt-2 text-[11px] leading-[1.4] text-zinc-300">{em.body}</div>
+      </div>
+    );
+  }
+
+  if (item.id === 'kyodo') {
+    return (
+      <div className="font-inter flex h-[214px] w-full flex-col overflow-hidden bg-[#2a0c35] text-white ring-1 ring-fuchsia-400/20">
+        <div className="relative h-[86px] w-full shrink-0 overflow-hidden bg-[#3c124d]">
+          {isDemo ? (
+            <img src={pubUrl('/tooltips/kyodo/banner.webp')} alt="" draggable={false} className="h-full w-full object-cover" />
+          ) : (
+            <div className="h-full w-full bg-gradient-to-tr from-zinc-800 to-zinc-700" />
+          )}
+        </div>
+        <div className="relative flex flex-1 flex-col items-center px-4 pb-3 pt-8 text-center">
+          {isDemo ? (
+            <img
+              src={pubUrl('/tooltips/kyodo/avatar.webp')}
+              alt={profileName}
+              draggable={false}
+              className="absolute -top-7 h-[56px] w-[56px] rounded-full object-cover ring-[3px] ring-[#2a0c35]"
+            />
+          ) : (
+            <div className="absolute -top-7 flex h-[56px] w-[56px] items-center justify-center rounded-full bg-zinc-800 text-[16px] font-semibold text-zinc-200 ring-[3px] ring-[#2a0c35]">
+              {profileName.slice(0, 1)}
+            </div>
+          )}
+          <div className="text-[14px] font-semibold leading-tight text-white">{profileName}</div>
+          <div className="text-[10.5px] text-fuchsia-200/70">{item.handle}</div>
+          <div className="mt-2 inline-flex items-center gap-1.5 rounded-full bg-white/10 px-2.5 py-0.5 text-[9.5px] text-fuchsia-100">
+            <img src={pubUrl('/tooltips/kyodo/calendar.svg')} alt="" className="h-2.5 w-2.5 opacity-80" />
+            <span>{item.kyodoPreview?.memberSince}</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="font-inter relative flex h-[214px] w-full flex-col overflow-hidden bg-white text-[#111] ring-2 ring-fuchsia-300/50">
+      <div className="relative h-[74px] w-full shrink-0 overflow-hidden bg-fuchsia-50">
+        {isDemo ? (
+          <img src={pubUrl('/tooltips/discord/banner.webp')} alt="" draggable={false} className="h-full w-full object-cover" />
+        ) : (
+          <div className="h-full w-full bg-gradient-to-r from-zinc-100 to-zinc-200" />
+        )}
+      </div>
+      <div className="relative flex-1 px-3.5 pb-3 pt-6">
+        <div className="absolute -top-7 left-3 h-[54px] w-[54px]">
+          {isDemo ? (
+            <>
+              <img
+                src={pubUrl('/tooltips/discord/avatar.webp')}
+                alt={profileName}
+                draggable={false}
+                className="h-full w-full rounded-full object-cover ring-[3px] ring-white"
+              />
+              <img
+                src={pubUrl('/tooltips/discord/decoration.png')}
+                alt=""
+                draggable={false}
+                className="pointer-events-none absolute -inset-1.5 h-[66px] w-[66px] object-contain"
+              />
+            </>
+          ) : (
+            <div className="flex h-full w-full items-center justify-center rounded-full bg-zinc-200 text-[16px] font-bold text-zinc-600 ring-[3px] ring-white">
+              {profileName.slice(0, 1)}
+            </div>
+          )}
+          <span className="absolute bottom-0 right-0 h-3 w-3 rounded-full bg-[#f23f43] ring-2 ring-white" />
+        </div>
+
+        {isDemo && (
+          <div className="absolute right-3 top-1.5 flex items-center gap-1">
+            <img src={pubUrl('/tooltips/discord/badge-nitro.png')} alt="" className="h-3.5 w-3.5 object-contain" />
+            <img src={pubUrl('/tooltips/discord/badge-boost.png')} alt="" className="h-3.5 w-3.5 object-contain" />
+          </div>
+        )}
+
+        <div className="mt-1 flex items-center gap-1.5">
+          <span className="text-[14px] font-bold text-[#111]">{profileName}</span>
+          {isDemo && <img src={pubUrl('/tooltips/discord/status-emoji.webp')} alt="" className="h-3.5 w-3.5 object-contain" />}
+        </div>
+        <div className="text-[10.5px] text-zinc-500">
+          {item.handle} · {item.discordPreview?.pronouns}
+        </div>
+        <div className="mt-1.5 flex items-center gap-1.5 rounded-lg border border-zinc-200/80 bg-zinc-50 px-2 py-1 text-[9.5px] text-zinc-700">
+          {isDemo && <img src={pubUrl('/tooltips/discord/bio-emoji.webp')} alt="" className="h-3.5 w-3.5 shrink-0 object-contain" />}
+          <span className="truncate">{item.discordPreview?.status}</span>
+          <img src={pubUrl('/tooltips/discord/x-icon.png')} alt="" className="ml-auto h-3 w-3 shrink-0 opacity-70" />
+        </div>
+      </div>
+    </div>
+  );
+});
+
+/**
+ * 1:1 Verbatim Port of `no` (`19dsl7yknr63m.js`):
+ * - All 4 card faces stay permanently mounted inside each slot via `useMemo` + `hidden={idx !== activeIdx}` -> ZERO DOM mount/unmount during drag!
+ * - Subscribes directly to `turnedMV.on('change', ...)` + synchronous `useLayoutEffect` on `at` wrap -> ZERO 1-frame teleport or React re-render stutter!
+ * - Resets `prevXRef` on wrap + uses exact `0.7 * sigmaFor((200/360) * deltaX)` motion blur with next-frame auto-clear!
+ * - Casts front-card atmospheric shadow via sibling portal (`casters`) with `visibility: 'inherit'` when active so parent hiding leaves 0 shadow residue!
+ */
+const SocialDeckSlot: React.FC<{
+  at: number;
+  shown: boolean;
+  socials: SocialItem[];
+  profileName: string;
+  turnedMV: MotionValue<number>;
+  casters: HTMLDivElement | null;
+  onCardClick: (at: number) => void;
+}> = React.memo(({ at, shown, socials, profileName, turnedMV, casters, onCardClick }) => {
+  const outerRef = useRef<HTMLDivElement>(null);
+  const clipRef = useRef<HTMLDivElement>(null);
+  const blurRef = useRef<HTMLDivElement>(null);
+  const shadeRef = useRef<HTMLDivElement>(null);
+  const shadowRef = useRef<HTMLDivElement>(null);
+  const atRef = useRef(at);
+  const prevXRef = useRef<number | null>(null);
+  const updateFnRef = useRef<((u: number) => void) | null>(null);
+  const reduced = useReducedMotion();
+
+  useElementSquircle(clipRef, CARDS_CFG.radius, 0.6);
+
+  useLayoutEffect(() => {
+    const canBlur = !reduced && supportsMotionBlur();
+    prevXRef.current = null;
+    let lastTime = 0;
+    let clearRaf = 0;
+    let lastZ = '';
+    let lastCast = -1;
+
+    const clearBlur = () => {
+      clearRaf = 0;
+      const b = blurRef.current;
+      if (b && b.style.filter) {
+        b.style.removeProperty('filter');
+        b.style.removeProperty('transform');
+      }
+    };
+
+    const apply = (turned: number) => {
+      const rel = atRef.current - turned;
+      const sgn = Math.sign(rel);
+      const absR = Math.abs(rel);
+      const c = Math.min(absR, 1);
+      const d = Math.max(absR - 1, 0);
+      const x = sgn * CARDS_CFG.spacing * (c + d);
+      const rotY = sgn * (CARDS_CFG.tilt * c - CARDS_CFG.swing * Math.sin(Math.PI * c));
+      const transform = `translate3d(${x}px, ${CARDS_CFG.drop * c}px, ${-CARDS_CFG.depth * (c + d)}px) rotateY(${rotY}deg)`;
+      const stack = String(Math.round((4 - absR) * 100));
+      const shade = c < 1 ? (1 - CARDS_CFG.shade) * c : 1 - CARDS_CFG.shade * Math.max(0, 1 - d);
+      const cast = smoothstep01(Math.max(0, 1 - 2 * absR)) * CARDS_CFG.shadow.strength;
+
+      const outer = outerRef.current;
+      if (outer) {
+        outer.style.transform = transform;
+        if (stack !== lastZ) {
+          lastZ = stack;
+          outer.style.zIndex = stack;
+        }
+      }
+
+      if (blurRef.current && canBlur) {
+        const now = performance.now();
+        const dtMs = lastTime ? now - lastTime : 0;
+        const deltaX = absR < 1.35 && prevXRef.current !== null && dtMs > 0 && dtMs < 100 ? Math.abs(x - prevXRef.current) : 0;
+        prevXRef.current = x;
+        lastTime = now;
+        const sigma = Math.min(5, 0.7 * sigmaFor((200 / 360) * deltaX));
+        if (clearRaf) {
+          cancelAnimationFrame(clearRaf);
+          clearRaf = 0;
+        }
+        if (sigma >= 0.25) {
+          const sx = 1 + Math.min(0.04, 0.01 * sigma);
+          blurRef.current.style.filter = `blur(${sigma.toFixed(2)}px)`;
+          blurRef.current.style.transform = `scaleX(${sx.toFixed(4)})`;
+          clearRaf = requestAnimationFrame(clearBlur);
+        } else if (blurRef.current.style.filter) {
+          clearBlur();
+        }
+      }
+
+      if (shadeRef.current) {
+        shadeRef.current.style.opacity = String(shade);
+      }
+
+      if (shadowRef.current && (cast !== 0 || lastCast !== 0)) {
+        lastCast = cast;
+        shadowRef.current.style.transform = transform;
+        shadowRef.current.style.opacity = String(cast);
+        // Use `'inherit'` (NEVER `'visible'`) so parent `visibility: hidden` hides every shadow plane!
+        shadowRef.current.style.visibility = cast > 0 ? 'inherit' : 'hidden';
+      }
+    };
+
+    updateFnRef.current = apply;
+    apply(turnedMV.get());
+    const unsub = turnedMV.on('change', apply);
+    return () => {
+      updateFnRef.current = null;
+      unsub();
+      if (clearRaf) cancelAnimationFrame(clearRaf);
+      clearBlur();
+    };
+  }, [turnedMV, casters, reduced]);
+
+  // Synchronous update on slot wrap (`at` change) so wrapped slot NEVER flashes at x=0!
+  useLayoutEffect(() => {
+    if (atRef.current !== at) {
+      atRef.current = at;
+      prevXRef.current = null;
+      updateFnRef.current?.(turnedMV.get());
+    }
+  }, [at, turnedMV]);
+
+  useLayoutEffect(() => {
+    const el = clipRef.current;
+    if (!el) return;
+    const syncH = (h: number) => {
+      if (shadowRef.current && h > 0) {
+        shadowRef.current.style.height = `${h}px`;
+      }
+    };
+    syncH(el.offsetHeight);
+    const ro = new ResizeObserver(([entry]) => {
+      const box = entry.borderBoxSize?.[0];
+      syncH(box ? box.blockSize : entry.contentRect.height);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [casters]);
+
+  useEffect(() => {
+    outerRef.current?.querySelectorAll('img').forEach((img) => {
+      img.decode?.().catch(() => {});
+    });
+  }, []);
+
+  const activeIdx = modWrap(at, socials.length);
+  const prebuiltFaces = useMemo(
+    () => socials.map((item) => <SocialCardFace key={item.id} item={item} profileName={profileName} />),
+    [socials, profileName]
+  );
+
+  return (
+    <>
+      <div
+        ref={outerRef}
+        onClick={() => onCardClick(atRef.current)}
+        className="absolute top-0"
+        style={{ left: -CARDS_CFG.width / 2, willChange: shown ? 'transform' : undefined }}
+      >
+        <div ref={blurRef}>
+          <div ref={clipRef} className="relative overflow-hidden" style={{ width: CARDS_CFG.width }}>
+            {socials.map((item, idx) => (
+              <div key={item.id} hidden={idx !== activeIdx}>
+                {prebuiltFaces[idx]}
+              </div>
+            ))}
+            <div ref={shadeRef} className="pointer-events-none absolute inset-0" style={{ background: '#191919', opacity: 0 }} />
+          </div>
+        </div>
+      </div>
+      {casters &&
+        createPortal(
+          <div
+            ref={shadowRef}
+            className="pointer-events-none absolute top-0"
+            style={{
+              left: -CARDS_CFG.width / 2,
+              width: CARDS_CFG.width,
+              borderRadius: CARDS_CFG.radius,
+              boxShadow: `${CARDS_CFG.shadow.x}px ${CARDS_CFG.shadow.y}px ${CARDS_CFG.shadow.blur}px ${CARDS_CFG.shadow.spread}px #191919`,
+              visibility: 'hidden',
+              willChange: shown ? 'transform, opacity' : undefined,
+            }}
+          />,
+          casters
+        )}
+    </>
+  );
+});
+
+/**
+ * 1:1 Verbatim Port of `t6` (`19dsl7yknr63m.js`):
+ * - Permanently mounted 31-tick ruler + smooth icon carousel driven purely by `turnedMV` & `tickerMV` (0 React re-renders during drag!).
+ */
+const SocialsScrubTicker: React.FC<{
+  socials: SocialItem[];
+  step: number;
+  turnedMV: MotionValue<number>;
+  tickerMV: MotionValue<number>;
+  copyingMV: MotionValue<number>;
+  visible: boolean;
+}> = React.memo(({ socials, step, turnedMV, tickerMV, copyingMV, visible }) => {
+  const n = Math.max(1, socials.length);
+  const activeIdx = modWrap(step, n);
+  const tickRefs = useRef<(HTMLSpanElement | null)[]>([]);
+  const iconRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const rulerWrapRef = useRef<HTMLDivElement>(null);
+
+  const updateTicker = useCallback(() => {
+    const raw = turnedMV.get();
+    const rounded = Math.round(raw);
+    const frac = raw - rounded;
+    const eased = 0.5 * Math.sign(frac) * (2 * Math.abs(frac)) ** 2;
+    const u = rounded + 0.5 * frac + 0.5 * eased;
+
+    const tk = clamp01(tickerMV.get());
+    const rulerAlpha = clamp01((tk - 0.45) / 0.55);
+
+    if (rulerWrapRef.current) {
+      rulerWrapRef.current.style.opacity = rulerAlpha.toFixed(3);
+    }
+
+    const fadeEdge = (dist: number, exp: number) => Math.max(0, 1 - (Math.abs(dist) / 132) ** exp);
+
+    if (rulerAlpha > 0) {
+      const scaled = 12 * u;
+      const base = Math.round(scaled);
+      for (let i = 0; i < TICKER_TICKS.length; i++) {
+        const el = tickRefs.current[i];
+        if (!el) continue;
+        const idx = base + TICKER_TICKS[i];
+        const m = modWrap(idx, 12);
+        if (Math.min(m, 12 - m) <= 2) {
+          el.style.opacity = '0';
+          continue;
+        }
+        const x = (idx - scaled) * 9;
+        const absX = Math.abs(x);
+        const edge = fadeEdge(x, 1.75);
+        const bell = Math.exp(-((absX / 36) ** 2));
+        const sy = 0.72 + 0.34 * bell;
+        const op = (0.16 + 0.34 * bell) * edge;
+        el.style.transform = `translate3d(${x.toFixed(2)}px, 0, 0) scale(0.75, ${sy.toFixed(3)})`;
+        el.style.opacity = op.toFixed(3);
+      }
+    }
+
+    for (let i = 0; i < n; i++) {
+      const el = iconRefs.current[i];
+      if (!el) continue;
+      let delta = modWrap(i - u, n);
+      if (delta > n / 2) delta -= n;
+      const x = 108 * delta;
+      const bell = Math.exp(-((Math.abs(x) / 52) ** 2));
+      const sc = 0.66 + (0.94 - 0.66) * bell;
+      const op = (0.36 + 0.64 * bell) * fadeEdge(x, 2.1) * rulerAlpha;
+      el.style.transform = `translate3d(${x.toFixed(2)}px, 0, 0) scale(${sc.toFixed(3)})`;
+      el.style.opacity = op.toFixed(3);
+    }
+  }, [n, turnedMV, tickerMV]);
+
+  useLayoutEffect(() => {
+    updateTicker();
+    const u1 = turnedMV.on('change', () => {
+      if (tickerMV.get() > 1e-4) updateTicker();
+    });
+    const u2 = tickerMV.on('change', updateTicker);
+    return () => {
+      u1();
+      u2();
+    };
+  }, [turnedMV, tickerMV, updateTicker, activeIdx]);
+
+  const iconOpacity = useTransform(copyingMV, (c) => clamp01(1 - c / 0.5));
+
+  return (
+    <>
+      <div
+        ref={rulerWrapRef}
+        aria-hidden="true"
+        className={`pointer-events-none absolute left-1/2 top-[28px] z-30 h-[44px] w-[264px] -ml-[132px] overflow-hidden ${visible ? 'will-change-transform' : ''}`}
+        style={{ opacity: 0 }}
+      >
+        <div className="absolute left-1/2 top-1/2">
+          {TICKER_TICKS.map((t, i) => (
+            <span
+              key={t}
+              ref={(el) => {
+                tickRefs.current[i] = el;
+              }}
+              className="absolute rounded-full bg-white"
+              style={{ left: -1, top: -7.5, width: 2, height: 15, opacity: 0 }}
+            />
+          ))}
+        </div>
+      </div>
+      <motion.div
+        aria-hidden="true"
+        className={`pointer-events-none absolute left-1/2 top-[50px] z-30 ${visible ? 'will-change-transform' : ''}`}
+        style={{ opacity: iconOpacity }}
+      >
+        {socials.map((s, i) => (
+          <div
+            key={s.id}
+            ref={(el) => {
+              iconRefs.current[i] = el;
+            }}
+            className="absolute left-0 top-0 -ml-[20px] -mt-[20px] flex h-[40px] w-[40px] items-center justify-center text-white"
+            style={{ opacity: 0 }}
+          >
+            <PlatformIcon id={s.id} className="h-[22px] w-[22px]" />
+          </div>
+        ))}
+      </motion.div>
+    </>
+  );
+});
+
+/**
+ * 1:1 Verbatim Port of `ns` (`19dsl7yknr63m.js`):
+ * - Framer Motion `MotionValue` driven deck (`turnedMV`, `stretchMV`, `sideMV`) — zero continuous idle RAF loop!
+ * - Analytical spring `glide` (`stiffness: 110, damping: 21, mass: 1`) + exponential `follow: 0.06` with `14 * dt` tanh velocity cap!
+ * - Fast-scrub ticker (`totalTravel >= 1.6 && speed >= 1.15`) only activates when aggressively scrubbing!
+ */
+const SocialDeck: React.FC<{
+  socials: SocialItem[];
+  profileName: string;
+  step: number;
+  shown: boolean;
+  go: (nextStep: number) => void;
+  sideMV: MotionValue<number>;
+  turnedMV: MotionValue<number>;
+  onScrubbingChange: (scrubbing: boolean) => void;
+}> = React.memo(({ socials, profileName, step, shown, go, sideMV, turnedMV, onScrubbingChange }) => {
+  const reduced = useReducedMotion();
+  const stretchMV = useMotionValue(0);
+  const deckAreaRef = useRef<HTMLDivElement>(null);
+  const [castersEl, setCastersEl] = useState<HTMLDivElement | null>(null);
+  const [grabbing, setGrabbing] = useState(false);
+
+  const animRef = useRef<{ stop: () => void } | null>(null);
+  const stretchAnimRef = useRef<{ stop: () => void } | null>(null);
+  const sideAnimRef = useRef<{ stop: () => void } | null>(null);
+  const manualRef = useRef(false);
+  const prevShownRef = useRef(shown);
+  const stepRef = useRef(step);
+  stepRef.current = step;
+
+  interface DragSession {
+    x: number;
+    y: number;
+    left: number;
+    right: number;
+    from: number;
+    goal: number;
+    front: number;
+    moved: boolean;
+    trail: { x: number; time: number }[];
+    frame: number;
+    last: number;
+  }
+  const dragRef = useRef<DragSession | null>(null);
+  const lastDragMovedRef = useRef(false);
+  const wheelActiveRef = useRef(false);
+  const releaseVelocityNotifyRef = useRef<(vel: number) => void>(() => {});
+
+  // Auto-turn animation when `step` advances externally (`duration: 0.95, ease: [0.64, 0.04, 0, 1]`)
+  useLayoutEffect(() => {
+    const opening = shown && !prevShownRef.current;
+    prevShownRef.current = shown;
+    if (reduced || opening || !shown) {
+      manualRef.current = false;
+      animRef.current?.stop();
+      stretchAnimRef.current?.stop();
+      stretchMV.jump(0);
+      sideAnimRef.current?.stop();
+      sideAnimRef.current = null;
+      sideMV.jump(0);
+      turnedMV.jump(step);
+      return;
+    }
+    if (manualRef.current) return;
+    const ctrl = animate(turnedMV, step, CARDS_CFG.turn);
+    animRef.current = ctrl;
+    return () => ctrl.stop();
+  }, [turnedMV, stretchMV, sideMV, step, shown, reduced]);
+
+  useEffect(() => {
+    return () => {
+      if (dragRef.current?.frame) cancelAnimationFrame(dragRef.current.frame);
+      wheelActiveRef.current = false;
+      onScrubbingChange(false);
+    };
+  }, [onScrubbingChange]);
+
+  // Verbatim fast-scrub detector (`totalTravel >= 1.6 && smoothedSpeed >= 1.15` cards/s)
+  useEffect(() => {
+    let active = false;
+    let lastU = turnedMV.get();
+    let lastTs = 0;
+    let speedEma = 0;
+    let hideTimer = 0;
+    let totalTravel = 0;
+
+    const setScrub = (next: boolean) => {
+      if (next !== active) {
+        active = next;
+        onScrubbingChange(next);
+      }
+    };
+
+    releaseVelocityNotifyRef.current = (vel: number) => {
+      window.clearTimeout(hideTimer);
+      if (!active) return;
+      const absV = Math.abs(vel);
+      if (absV < 0.45) {
+        speedEma = 0;
+        setScrub(false);
+      } else {
+        speedEma = Math.max(speedEma, absV);
+        hideTimer = window.setTimeout(() => {
+          speedEma = 0;
+          setScrub(false);
+        }, 110);
+      }
+    };
+
+    const unsub = turnedMV.on('change', (val) => {
+      const now = performance.now();
+      const dt = lastTs ? (now - lastTs) / 1000 : 0;
+      const delta = Math.abs(val - lastU);
+      lastU = val;
+      totalTravel = now - lastTs > 400 ? 0 : totalTravel + delta;
+      lastTs = now;
+
+      if (!manualRef.current || !shown) {
+        window.clearTimeout(hideTimer);
+        speedEma = 0;
+        totalTravel = 0;
+        setScrub(false);
+        return;
+      }
+
+      const alpha = dt > 0 ? 1 - Math.exp(-Math.min(dt, 0.05) / 0.035) : 1;
+      const instSpeed = dt > 0.002 && dt < 0.15 ? delta / dt : 0;
+      speedEma += (instSpeed - speedEma) * alpha;
+
+      const interacting = !!dragRef.current || wheelActiveRef.current;
+      if (!active) {
+        if (!interacting || totalTravel < 1.6 || speedEma < 1.15) return;
+        setScrub(true);
+      }
+      window.clearTimeout(hideTimer);
+      if (!interacting && speedEma < 0.45) {
+        speedEma = 0;
+        setScrub(false);
+        return;
+      }
+      hideTimer = window.setTimeout(() => {
+        speedEma = 0;
+        setScrub(false);
+      }, dragRef.current ? 450 : wheelActiveRef.current ? 200 : 110);
+    });
+
+    return () => {
+      window.clearTimeout(hideTimer);
+      unsub();
+      setScrub(false);
+    };
+  }, [turnedMV, shown, onScrubbingChange]);
+
+  const canInteract = shown && socials.length > 1;
+  const pxToCards = (px: number) => px / TOOLTIP_SCALE / CARDS_CFG.drag;
+
+  const stepDrag = (nowMs: number) => {
+    const sess = dragRef.current;
+    if (!sess) return;
+    sess.frame = 0;
+    const dt = sess.last ? (nowMs - sess.last) / 1000 : 0;
+    sess.last = nowMs;
+    const cur = turnedMV.get();
+    const diff = sess.goal - cur;
+    if (Math.abs(diff) > 1e-4) {
+      const rawStep = diff * (1 - Math.exp(-dt / Math.max(CARDS_CFG.follow, 0.001)));
+      const next = cur + (dt > 0 ? tanhCap(rawStep, 14 * dt) : 0);
+      turnedMV.set(next);
+      const rounded = Math.round(next);
+      if (rounded !== sess.front) {
+        sess.front = rounded;
+        soundEngine.playHover(680 + modWrap(rounded, socials.length) * 70);
+        go(rounded);
+      }
+      sess.frame = requestAnimationFrame(stepDrag);
+    } else {
+      sess.last = 0;
+    }
+  };
+
+  const endDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    const sess = dragRef.current;
+    if (!sess) return;
+    cancelAnimationFrame(sess.frame);
+    lastDragMovedRef.current = sess.moved;
+    dragRef.current = null;
+
+    const hasPos = e.type !== 'pointercancel' || e.clientX !== 0 || e.clientY !== 0;
+    const insideTooltip =
+      e.pointerType === 'touch' ||
+      Boolean(hasPos && document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-tooltip]'));
+
+    pointerOnTooltip(insideTooltip);
+    grabTooltip(false, hasPos && (sess.moved || !insideTooltip) ? { x: e.clientX, y: e.clientY } : undefined);
+    setGrabbing(false);
+
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+
+    stretchAnimRef.current = animate(stretchMV, 0, CARDS_CFG.stretch.back);
+    sideAnimRef.current?.stop();
+    sideAnimRef.current = animate(sideMV, 0, {
+      ...CARDS_CFG.stretch.back,
+      onComplete: () => {
+        sideAnimRef.current = null;
+      },
+    });
+
+    const first = sess.trail[0];
+    const last = sess.trail[sess.trail.length - 1];
+    const stale = !first || !last || e.timeStamp - last.time > 45;
+    const span = first && last ? Math.max((last.time - first.time) / 1000, 0.001) : 1;
+    const rawVel = stale ? 0 : -pxToCards(last.x - first.x) / span;
+    const vel = tanhCap(Math.abs(rawVel) > 0.15 ? rawVel : stale ? 0 : turnedMV.getVelocity(), 14);
+    releaseVelocityNotifyRef.current(vel);
+
+    const cur = turnedMV.get();
+    const curRound = Math.round(cur);
+    let target = Math.round(cur + vel * CARDS_CFG.reach);
+    if (target === curRound && Math.abs(vel) > 0.75) {
+      target = curRound + Math.sign(vel);
+    }
+    target = Math.max(curRound - 4, Math.min(curRound + 4, target));
+    if (e.pointerType === 'touch' && Math.abs(vel) > 0.75) {
+      target = vel > 0 ? Math.floor(cur) + 1 : Math.ceil(cur) - 1;
+    }
+
+    let lastFront = sess.front;
+    animRef.current = animate(turnedMV, target, {
+      ...CARDS_CFG.glide,
+      velocity: vel,
+      onUpdate: (v) => {
+        const r = Math.round(v);
+        if (r !== lastFront) {
+          lastFront = r;
+          soundEngine.playHover(680 + modWrap(r, socials.length) * 70);
+          go(r);
+        }
+      },
+      onComplete: () => {
+        if (target !== lastFront) go(target);
+        manualRef.current = false;
+      },
+    });
+  };
+
+  // Horizontal trackpad / mouse-wheel scrubbing (verbatim `ns` wheel handler)
+  useEffect(() => {
+    const el = deckAreaRef.current;
+    if (!el || !canInteract) return;
+    let wheelFront: number | null = null;
+    let reducedAccum = 0;
+    let snapTimer = 0;
+    let lastWheelTs = 0;
+
+    const snap = () => {
+      lastWheelTs = 0;
+      wheelActiveRef.current = false;
+      if (wheelFront === null) return;
+      if (dragRef.current) {
+        wheelFront = null;
+        return;
+      }
+      releaseVelocityNotifyRef.current(0);
+      const target = Math.round(turnedMV.get());
+      if (target !== wheelFront) go(target);
+      wheelFront = null;
+      animRef.current = animate(turnedMV, target, {
+        ...CARDS_CFG.glide,
+        onComplete: () => {
+          manualRef.current = false;
+        },
+      });
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
+      e.preventDefault();
+      if (dragRef.current) return;
+      const deltaCards = pxToCards(e.deltaX * (e.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16 : 1));
+      if (reduced) {
+        reducedAccum += deltaCards;
+        if (Math.abs(reducedAccum) < 1) return;
+        go(stepRef.current + Math.sign(reducedAccum));
+        reducedAccum = 0;
+        return;
+      }
+      wheelActiveRef.current = true;
+      if (wheelFront === null) {
+        animRef.current?.stop();
+        manualRef.current = true;
+        wheelFront = stepRef.current;
+      }
+      const dt = lastWheelTs && e.timeStamp - lastWheelTs <= 80 ? Math.max(1 / 120, (e.timeStamp - lastWheelTs) / 1000) : 0.06;
+      lastWheelTs = e.timeStamp;
+      const next = turnedMV.get() + tanhCap(deltaCards, 14 * dt);
+      turnedMV.set(next);
+      const rounded = Math.round(next);
+      if (rounded !== wheelFront) {
+        wheelFront = rounded;
+        soundEngine.playHover(680 + modWrap(rounded, socials.length) * 70);
+        go(rounded);
+      }
+      window.clearTimeout(snapTimer);
+      snapTimer = window.setTimeout(snap, 120);
+    };
+
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+      window.clearTimeout(snapTimer);
+      snap();
+    };
+  }, [canInteract, reduced, turnedMV, go, socials.length]);
+
+  const handleCardClick = useCallback(
+    (targetAt: number) => {
+      if (lastDragMovedRef.current || targetAt === stepRef.current) return;
+      animRef.current?.stop();
+      manualRef.current = true;
+      soundEngine.playTap();
+      let lastFront = stepRef.current;
+      animRef.current = animate(turnedMV, targetAt, {
+        ...CARDS_CFG.glide,
+        onUpdate: (v) => {
+          const r = Math.round(v);
+          if (r !== lastFront) {
+            lastFront = r;
+            go(r);
+          }
+        },
+        onComplete: () => {
+          if (targetAt !== lastFront) go(targetAt);
+          manualRef.current = false;
+        },
+      });
+    },
+    [turnedMV, go]
+  );
+
+  const perspStyle = useMemo(
+    () => ({
+      top: CARDS_CFG.top,
+      perspective: CARDS_CFG.perspective,
+      perspectiveOrigin: `0 ${CARDS_CFG.eye}px`,
+    }),
+    []
+  );
+
+  return (
+    <motion.div
+      ref={deckAreaRef}
+      className="absolute inset-0 touch-none select-none"
+      style={{ y: stretchMV, cursor: canInteract ? (grabbing ? 'grabbing' : 'grab') : undefined }}
+      onPointerDown={(e) => {
+        if (!canInteract || e.button !== 0) return;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        animRef.current?.stop();
+        stretchAnimRef.current?.stop();
+        manualRef.current = true;
+        const cur = turnedMV.get();
+        const rect = e.currentTarget.getBoundingClientRect();
+        const sidePx = sideMV.get() * TOOLTIP_SCALE;
+        lastDragMovedRef.current = false;
+        dragRef.current = {
+          x: e.clientX,
+          left: rect.left - Math.min(sidePx, 0),
+          right: rect.right - Math.max(sidePx, 0),
+          y: e.clientY - invRubberBand(stretchMV.get(), CARDS_CFG.stretch.reach, CARDS_CFG.stretch.resist) * TOOLTIP_SCALE,
+          from: cur,
+          goal: cur,
+          front: stepRef.current,
+          moved: false,
+          trail: [{ x: e.clientX, time: e.timeStamp }],
+          frame: 0,
+          last: 0,
+        };
+        grabTooltip(true);
+        setGrabbing(true);
+      }}
+      onPointerMove={(e) => {
+        const sess = dragRef.current;
+        if (!sess) return;
+        const clampedX = Math.min(Math.max(e.clientX, sess.left), sess.right);
+        const overX = e.clientX - clampedX;
+        if (!sess.moved && Math.hypot(e.clientX - sess.x, e.clientY - sess.y) > 4) {
+          sess.moved = true;
+        }
+        sess.goal = sess.from - pxToCards(e.clientX - sess.x);
+        if (!sess.frame) {
+          sess.last = 0;
+          sess.frame = requestAnimationFrame(stepDrag);
+        }
+        stretchMV.set(rubberBand((e.clientY - sess.y) / TOOLTIP_SCALE, CARDS_CFG.stretch.reach, CARDS_CFG.stretch.resist));
+        if (overX !== 0) {
+          sideAnimRef.current?.stop();
+          sideAnimRef.current = null;
+          sideMV.set(rubberBand(overX / TOOLTIP_SCALE, CARDS_CFG.pull.reach, CARDS_CFG.pull.resist));
+        } else if (!sideAnimRef.current) {
+          sideMV.set(0);
+        }
+        sess.trail.push({ x: e.clientX, time: e.timeStamp });
+        while (sess.trail.length > 2 && e.timeStamp - sess.trail[0].time > 80) {
+          sess.trail.shift();
+        }
+      }}
+      onPointerUp={endDrag}
+      onPointerCancel={endDrag}
+    >
+      <div className="absolute left-1/2" style={perspStyle}>
+        {DECK_OFFSETS.map((off) => {
+          const at = step + off;
+          return (
+            <SocialDeckSlot
+              key={modWrap(at, DECK_OFFSETS.length)}
+              at={at}
+              shown={shown}
+              socials={socials}
+              profileName={profileName}
+              turnedMV={turnedMV}
+              casters={castersEl}
+              onCardClick={handleCardClick}
+            />
+          );
+        })}
+      </div>
+      <div ref={setCastersEl} className="pointer-events-none absolute left-1/2" style={perspStyle} />
+    </motion.div>
+  );
+});
 
 /**
  * 1. Persistent DOM Socials Popover (`socials:profiles`):
- * - Stays permanently mounted (`visibility: visible/hidden` via `useGone`) -> 0ms mount latency!
- * - Verbatim `useTooltipBlur` (`shutter: 180`) directional spring motion blur!
- * - Pauses internal 60fps card-deck RAF completely while hidden -> 0 idle CPU cost!
+ * - 1:1 Verbatim architecture of `t9` + `ne` + `ns` + `no` + `t6` (`19dsl7yknr63m.js`)!
+ * - Zero idle RAF, zero DOM mount/unmount during card swipes, analytical Framer Motion spring glide!
  */
 const SocialsPopover: React.FC<{
   config: PortfolioConfig;
@@ -121,25 +1167,76 @@ const SocialsPopover: React.FC<{
 }> = React.memo(({ config, shown }) => {
   const { socials, profile } = config;
   const nCards = socials.length;
+  const reduced = useReducedMotion();
 
   const [gone, markGone] = useGone(shown, 0.1);
   const visible = !gone;
 
-  const [frontIndex, setFrontIndex] = useState(0);
-  const [isDragging, setIsDragging] = useState(false);
-  const [popoverHovered, setPopoverHovered] = useState(false);
+  const { step, go } = useProfileCycle(nCards, 1.8, shown, gone);
+  const [scrubbing, setScrubbing] = useState(false);
   const [pillHovered, setPillHovered] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const outerRef = useRef<HTMLDivElement>(null);
   const blurRef = useRef<HTMLDivElement>(null);
-  const panelStretchRef = useRef<HTMLDivElement>(null);
-  const deckWrapRef = useRef<HTMLDivElement>(null);
-  const rulerTrackRef = useRef<HTMLDivElement>(null);
-  const cardRefs = useRef<(HTMLDivElement | null)[]>([]);
-  const blurCardRefs = useRef<(HTMLDivElement | null)[]>([]);
-  const shadeRefs = useRef<(HTMLDivElement | null)[]>([]);
-  const shadowRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const pillContentRef = useRef<HTMLDivElement>(null);
+  const copiedContentRef = useRef<HTMLDivElement>(null);
+
+  const turnedMV = useMotionValue(step);
+  const sideMV = useMotionValue(0);
+  const tickerMV = useMotionValue(0);
+  const copyingMV = useMotionValue(0);
+  const pillWidthMV = useMotionValue(0);
+  const copiedWidthMV = useMotionValue(0);
+
+  useLayoutEffect(() => {
+    const pEl = pillContentRef.current;
+    const cEl = copiedContentRef.current;
+    if (!pEl || !cEl) return;
+    if (pEl.offsetWidth > 0) pillWidthMV.set(pEl.offsetWidth);
+    if (cEl.offsetWidth > 0) copiedWidthMV.set(cEl.offsetWidth);
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const w = entry.borderBoxSize?.[0]?.inlineSize ?? (entry.target as HTMLElement).offsetWidth;
+        if (w <= 0) continue;
+        if (entry.target === pEl) pillWidthMV.set(w);
+        else if (entry.target === cEl) copiedWidthMV.set(w);
+      }
+    });
+    ro.observe(pEl);
+    ro.observe(cEl);
+    return () => ro.disconnect();
+  }, [pillWidthMV, copiedWidthMV]);
+
+  const pulledScaleX = useTransform(sideMV, (v) => 1 + Math.abs(v) / 400);
+  const pulledOriginX = useTransform(sideMV, (v) => (v < 0 ? 1 : 0));
+  const pulledStyle = useMemo(() => ({ scaleX: pulledScaleX, originX: pulledOriginX }), [pulledScaleX, pulledOriginX]);
+
+  const tickerActive = shown && scrubbing;
+  useEffect(() => {
+    const ctrl = animate(tickerMV, tickerActive ? 1 : 0, reduced ? { duration: 0 } : tickerActive ? TICKER_ENTER_SPRING : TICKER_EXIT_EASE);
+    return () => ctrl.stop();
+  }, [tickerMV, tickerActive, reduced]);
+
+  const copyingActive = copied && !tickerActive;
+  useEffect(() => {
+    const ctrl = animate(copyingMV, copyingActive ? 1 : 0, reduced ? { duration: 0 } : COPIED_MORPH_EASE);
+    return () => ctrl.stop();
+  }, [copyingMV, copyingActive, reduced]);
+
+  const pillWidth = useTransform([pillWidthMV, copiedWidthMV, copyingMV, tickerMV], ([pw, cw, cp, tk]: number[]) =>
+    pw > 0 ? (pw + (cw - pw) * cp) * (1 - tk) + 296 * tk : 'auto'
+  );
+  const pillOpacity = useTransform([tickerMV, copyingMV], ([tk, cp]: number[]) => clamp01(1 - tk / 0.45) * clamp01(1 - cp / 0.5));
+  const pillFilter = useTransform([tickerMV, copyingMV], ([tk, cp]: number[]) => {
+    const b = Math.max((1 - clamp01(1 - tk / 0.45)) * 4, 4 * clamp01(cp / 0.5));
+    return b > 0.05 ? `blur(${b.toFixed(2)}px)` : 'none';
+  });
+  const pillY = useTransform(copyingMV, (cp) => -12 * clamp01(cp / 0.5));
+  const copiedOpacity = useTransform([tickerMV, copyingMV], ([tk, cp]: number[]) => clamp01(1 - tk / 0.45) * clamp01((cp - 0.15) / 0.7));
+  const copiedY = useTransform(copyingMV, (cp) => (1 - clamp01((cp - 0.15) / 0.7)) * 12);
+  const pillBg = useTransform(copyingMV, [0.12, 0.65], ['#242424', '#00aeff']);
 
   const getOrigin = useCallback(() => ({ x: 325.5, y: 0 }), []);
   const onFrame = useCallback(() => markTooltipRectDirty('socials:profiles'), []);
@@ -155,431 +1252,27 @@ const SocialsPopover: React.FC<{
     return () => registerTooltipElement('socials:profiles', null, false);
   }, [visible]);
 
-  const physRef = useRef({
-    u: 0,
-    v: 0,
-    goal: 0,
-    front: 0,
-    mode: 'idle' as 'idle' | 'drag' | 'glide' | 'turn',
-    turnFrom: 0,
-    turnTo: 0,
-    turnStart: 0,
-    stretchY: 0,
-    stretchVelY: 0,
-    pullX: 0,
-    pullVelX: 0,
-    startX: 0,
-    startY: 0,
-    fromU: 0,
-    leftBound: 0,
-    rightBound: 0,
-    moved: false,
-    trail: [] as { x: number; time: number }[],
-    prevCardX: [0, 0, 0, 0, 0],
-    hovered: false,
-    copied: false,
-    autoNextAt: performance.now() * 0.001 + 1.8,
-  });
+  const activeSocial = socials[modWrap(step, nCards)];
 
-  physRef.current.hovered = popoverHovered;
-  physRef.current.copied = copied;
-
-  const activeSocial = socials[modWrap(frontIndex, nCards)];
-
-  const handleCopy = () => {
+  const handleCopy = useCallback(() => {
     navigator.clipboard?.writeText(activeSocial.copyText).catch(() => {});
     soundEngine.playCopy();
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1000);
-  };
+  }, [activeSocial.copyText]);
 
-  useEffect(() => {
-    if (!visible) return;
-    let raf = 0;
-    let lastT = performance.now() * 0.001;
-    physRef.current.autoNextAt = lastT + 1.8;
-
-    const applyDom = (dt: number) => {
-      const p = physRef.current;
-      const u = p.u;
-
-      if (deckWrapRef.current) {
-        deckWrapRef.current.style.transform = `translate3d(${p.pullX.toFixed(2)}px, ${p.stretchY.toFixed(2)}px, 0)`;
-      }
-      if (panelStretchRef.current) {
-        const stretchScaleX = 1 + Math.min(0.05, Math.abs(p.pullX) / 280);
-        const shiftX = p.pullX * 0.45;
-        panelStretchRef.current.style.transform =
-          Math.abs(p.pullX) > 0.05
-            ? `translate3d(${shiftX.toFixed(2)}px, 0, 0) scaleX(${stretchScaleX.toFixed(4)})`
-            : '';
-      }
-
-      if (rulerTrackRef.current) {
-        const wrappedCont = modWrap(u, nCards);
-        rulerTrackRef.current.style.transform = `translate3d(${(1.5 - wrappedCont) * 86}px, 0, 0)`;
-      }
-
-      for (let slot = 0; slot < DECK_OFFSETS.length; slot++) {
-        const at = p.front + DECK_OFFSETS[slot];
-        const rel = at - u;
-        const absR = Math.abs(rel);
-        const sgn = Math.sign(rel);
-        const c = Math.min(absR, 1);
-        const d = Math.max(absR - 1, 0);
-
-        const x = sgn * 89 * (c + d);
-        const y = 20 * c;
-        const z = -176 * (c + d);
-        const rotY = sgn * (-50 * c);
-        const transform = `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, ${z.toFixed(2)}px) rotateY(${rotY.toFixed(2)}deg)`;
-        const stack = String(Math.round((4 - absR) * 100));
-        // Verbatim `19dsl7yknr63m.js`: immediate neighbors (`±1`) have 0% darkening; only cards further back dim!
-        const shade = d > 0 ? Math.min(1, d) : 0;
-        const cast = smoothstep01(Math.max(0, 1 - 2 * absR));
-
-        const cardEl = cardRefs.current[slot];
-        if (cardEl) {
-          cardEl.style.transform = transform;
-          cardEl.style.zIndex = stack;
-          cardEl.style.opacity = absR > 2.05 ? '0' : '1';
-        }
-
-        const blurEl = blurCardRefs.current[slot];
-        if (blurEl) {
-          const speedPx = absR < 1.35 && dt > 0 ? Math.abs(x - p.prevCardX[slot]) : 0;
-          const sigma = Math.min(4.2, speedPx * 0.055);
-          if (sigma >= 0.35) {
-            const sx = 1 + Math.min(0.035, 0.009 * sigma);
-            blurEl.style.filter = `blur(${sigma.toFixed(2)}px)`;
-            blurEl.style.transform = `scaleX(${sx.toFixed(4)})`;
-          } else if (blurEl.style.filter) {
-            blurEl.style.filter = '';
-            blurEl.style.transform = '';
-          }
-        }
-        p.prevCardX[slot] = x;
-
-        const shadeEl = shadeRefs.current[slot];
-        if (shadeEl) shadeEl.style.opacity = shade.toFixed(3);
-
-        const shadowEl = shadowRefs.current[slot];
-        if (shadowEl) {
-          shadowEl.style.transform = transform;
-          shadowEl.style.opacity = cast.toFixed(3);
-          // CRITICAL CSS spec: use `'inherit'` (NEVER `'visible'`) so parent `visibility: hidden` hides all card shadows!
-          shadowEl.style.visibility = cast > 0.01 ? 'inherit' : 'hidden';
-        }
-      }
-    };
-
-    const tick = () => {
-      const now = performance.now() * 0.001;
-      const dt = Math.min(0.05, Math.max(0.001, now - lastT));
-      lastT = now;
-      const p = physRef.current;
-
-      if (p.mode === 'drag') {
-        const prevU = p.u;
-        const alpha = 1 - Math.exp(-dt / 0.06);
-        p.u += (p.goal - p.u) * alpha;
-        p.v = (p.u - prevU) / dt;
-        const rounded = Math.round(p.u);
-        if (rounded !== p.front) {
-          p.front = rounded;
-          soundEngine.playHover(680 + modWrap(rounded, nCards) * 70);
-          setFrontIndex(rounded);
-        }
-      } else if (p.mode === 'glide') {
-        const acc = 110 * (p.goal - p.u) - 21 * p.v;
-        p.v += acc * dt;
-        p.u += p.v * dt;
-        const rounded = Math.round(p.u);
-        if (rounded !== p.front) {
-          p.front = rounded;
-          soundEngine.playHover(680 + modWrap(rounded, nCards) * 70);
-          setFrontIndex(rounded);
-        }
-        if (Math.abs(p.goal - p.u) < 0.0015 && Math.abs(p.v) < 0.01) {
-          p.u = p.goal;
-          p.v = 0;
-          p.mode = 'idle';
-          p.autoNextAt = now + 1.8;
-        }
-      } else if (p.mode === 'turn') {
-        const prog = Math.min(1, (now - p.turnStart) / 0.95);
-        const eased = solveCubicBezier(0.64, 0.04, 0, 1, prog);
-        p.u = p.turnFrom + (p.turnTo - p.turnFrom) * eased;
-        const rounded = Math.round(p.u);
-        if (rounded !== p.front) {
-          p.front = rounded;
-          setFrontIndex(rounded);
-        }
-        if (prog >= 1) {
-          p.u = p.turnTo;
-          p.v = 0;
-          p.mode = 'idle';
-          p.autoNextAt = now + 1.8;
-        }
-      } else {
-        if (!p.hovered && !p.copied && now >= p.autoNextAt) {
-          p.mode = 'turn';
-          p.turnFrom = p.u;
-          p.turnTo = Math.round(p.u) + 1;
-          p.turnStart = now;
-        } else if (p.hovered || p.copied) {
-          p.autoNextAt = now + 1.4;
-        }
-      }
-
-      if (p.mode !== 'drag') {
-        if (Math.abs(p.stretchY) > 0.05 || Math.abs(p.stretchVelY) > 0.1) {
-          const ay = -400 * p.stretchY - 30 * p.stretchVelY;
-          p.stretchVelY += ay * dt;
-          p.stretchY += p.stretchVelY * dt;
-        } else {
-          p.stretchY = 0;
-          p.stretchVelY = 0;
-        }
-        if (Math.abs(p.pullX) > 0.05 || Math.abs(p.pullVelX) > 0.1) {
-          const ax = -400 * p.pullX - 30 * p.pullVelX;
-          p.pullVelX += ax * dt;
-          p.pullX += p.pullVelX * dt;
-        } else {
-          p.pullX = 0;
-          p.pullVelX = 0;
-        }
-      }
-
-      const isSettledIdle =
-        p.mode === 'idle' &&
-        Math.abs(p.stretchY) < 1e-4 &&
-        Math.abs(p.pullX) < 1e-4 &&
-        Math.abs(p.v) < 1e-4;
-      if (!isSettledIdle || !domSettled) {
-        applyDom(dt);
-        domSettled = isSettledIdle;
-      }
-      raf = requestAnimationFrame(tick);
-    };
-
-    let domSettled = false;
-    applyDom(0);
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [nCards, visible]);
-
-  useEffect(() => {
-    const el = deckWrapRef.current;
-    if (!el || !visible) return;
-    let snapTimer: number | null = null;
-    const onWheel = (e: WheelEvent) => {
-      // Only handle horizontal wheel gestures so vertical page scrolling is never hijacked!
-      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) return;
-      const rawDelta = e.deltaX;
-      if (Math.abs(rawDelta) < 2) return;
-      e.preventDefault();
-      const p = physRef.current;
-      if (p.mode === 'drag') return;
-      const step = (rawDelta * (e.deltaMode === 1 ? 16 : 1)) / (140 * TOOLTIP_SCALE);
-      p.mode = 'glide';
-      p.u += Math.tanh(step / 0.85) * 0.85;
-      p.goal = p.u;
-      p.v = 0;
-      const rounded = Math.round(p.u);
-      if (rounded !== p.front) {
-        p.front = rounded;
-        soundEngine.playHover(680 + modWrap(rounded, nCards) * 70);
-        setFrontIndex(rounded);
-      }
-      if (snapTimer !== null) window.clearTimeout(snapTimer);
-      snapTimer = window.setTimeout(() => {
-        snapTimer = null;
-        if (physRef.current.mode !== 'drag') {
-          physRef.current.goal = Math.round(physRef.current.u);
-          physRef.current.mode = 'glide';
-        }
-      }, 120);
-    };
-    el.addEventListener('wheel', onWheel, { passive: false });
-    return () => {
-      el.removeEventListener('wheel', onWheel);
-      if (snapTimer !== null) window.clearTimeout(snapTimer);
-    };
-  }, [nCards, visible]);
-
-  const renderCard = (item: SocialItem) => {
-    const isDemo = Boolean(item.useDemoAssets);
-    if (item.id === 'x') {
-      return (
-        <div className="font-inter flex h-full w-full flex-col overflow-hidden rounded-[26px] bg-[#0B0B0D] text-white shadow-xl ring-1 ring-white/10">
-          <div className="relative h-[78px] w-full shrink-0 overflow-hidden bg-[#18181b]">
-            {isDemo ? (
-              <img src={pubUrl('/tooltips/x/banner.jpg')} alt="" draggable={false} className="h-full w-full object-cover" />
-            ) : (
-              <div className="h-full w-full bg-gradient-to-br from-zinc-700 to-zinc-900" />
-            )}
-          </div>
-          <div className="relative flex-1 px-3.5 pb-3 pt-1">
-            {isDemo ? (
-              <img
-                src={pubUrl('/tooltips/x/avatar.jpg')}
-                alt={profile.name}
-                draggable={false}
-                className="absolute -top-7 left-3.5 h-[52px] w-[52px] rounded-full object-cover ring-[3px] ring-[#0B0B0D]"
-              />
-            ) : (
-              <div className="absolute -top-7 left-3.5 flex h-[52px] w-[52px] items-center justify-center rounded-full bg-zinc-800 text-[15px] font-semibold text-zinc-300 ring-[3px] ring-[#0B0B0D]">
-                {profile.name.slice(0, 1)}
-              </div>
-            )}
-            <div className="flex justify-end gap-1.5 pt-1">
-              <span className="flex h-6 w-6 items-center justify-center rounded-full border border-white/15">
-                <img src={pubUrl('/tooltips/x/notify.svg')} alt="" className="h-3.5 w-3.5 opacity-85" />
-              </span>
-              <span className="flex h-6 w-6 items-center justify-center rounded-full border border-white/15">
-                <img src={pubUrl('/tooltips/x/share.svg')} alt="" className="h-3.5 w-3.5 opacity-85" />
-              </span>
-            </div>
-            <div className="mt-1.5 flex items-center gap-1 text-[13.5px] font-bold leading-tight">
-              <span>{profile.name}</span>
-              <img src={pubUrl('/tooltips/x/verified.svg')} alt="" className="h-3.5 w-3.5" />
-              {isDemo && <img src={pubUrl('/tooltips/x/affiliate.jpg')} alt="" className="h-3.5 w-3.5 rounded-[3px] object-cover" />}
-            </div>
-            <div className="text-[11px] text-[#71767b]">{item.handle}</div>
-            <div className="mt-1.5 line-clamp-2 text-[10.5px] leading-[1.32] text-[#e7e9ea]">{item.bio}</div>
-            <div className="mt-1.5 flex items-center gap-2.5 text-[9.5px] text-[#71767b]">
-              <span className="inline-flex items-center gap-1">
-                <img src={pubUrl('/tooltips/x/briefcase.svg')} alt="" className="h-2.5 w-2.5 opacity-70" />
-                Design
-              </span>
-              <span className="inline-flex items-center gap-1">
-                <img src={pubUrl('/tooltips/x/joined.svg')} alt="" className="h-2.5 w-2.5 opacity-70" />
-                Joined 2020
-              </span>
-            </div>
-          </div>
-        </div>
-      );
+  const displayParts = useMemo(() => {
+    if (activeSocial.id === 'email') {
+      return { lead: 'mailto:', tail: activeSocial.displayUrl };
     }
-
-    if (item.id === 'email') {
-      const em = item.emailPreview!;
-      return (
-        <div className="font-inter flex h-full w-full flex-col overflow-hidden rounded-[26px] bg-[#141416] px-4 py-3 text-white shadow-xl ring-1 ring-white/10">
-          <div className="flex items-center justify-between">
-            <img src={pubUrl('/tooltips/mail/close.png')} alt="" draggable={false} className="h-6 w-6 rounded-full object-contain" />
-            <div className="flex items-center gap-2">
-              <img src={pubUrl('/tooltips/mail/bell.svg')} alt="" draggable={false} className="h-3.5 w-3.5 opacity-60" />
-              <img src={pubUrl('/tooltips/mail/send.png')} alt="" draggable={false} className="h-6 w-6 rounded-full object-contain" />
-            </div>
-          </div>
-          <div className="mt-2.5 truncate text-[15px] font-semibold tracking-tight text-white">{em.subject}</div>
-          <div className="mt-2 space-y-1 border-b border-white/10 pb-2 text-[10.5px] text-zinc-400">
-            <div>
-              To: <span className="text-[#38bdf8]">{em.to}</span>
-            </div>
-            <div className="truncate">Cc/Bcc, From: {em.from}</div>
-            <div className="truncate">
-              Subject: <span className="text-zinc-200">{em.subject}</span>
-            </div>
-          </div>
-          <div className="mt-2 text-[11px] leading-[1.4] text-zinc-300">{em.body}</div>
-        </div>
-      );
+    if (activeSocial.displayUrl.includes('/')) {
+      const idx = activeSocial.displayUrl.indexOf('/');
+      return { lead: activeSocial.displayUrl.slice(0, idx + 1), tail: activeSocial.displayUrl.slice(idx + 1) };
     }
+    return { lead: '', tail: activeSocial.displayUrl };
+  }, [activeSocial]);
 
-    if (item.id === 'kyodo') {
-      return (
-        <div className="font-inter flex h-full w-full flex-col overflow-hidden rounded-[26px] bg-[#2a0c35] text-white shadow-xl ring-1 ring-fuchsia-400/20">
-          <div className="relative h-[86px] w-full shrink-0 overflow-hidden bg-[#3c124d]">
-            {isDemo ? (
-              <img src={pubUrl('/tooltips/kyodo/banner.webp')} alt="" draggable={false} className="h-full w-full object-cover" />
-            ) : (
-              <div className="h-full w-full bg-gradient-to-tr from-zinc-800 to-zinc-700" />
-            )}
-          </div>
-          <div className="relative flex flex-1 flex-col items-center px-4 pb-3 pt-8 text-center">
-            {isDemo ? (
-              <img
-                src={pubUrl('/tooltips/kyodo/avatar.webp')}
-                alt={profile.name}
-                draggable={false}
-                className="absolute -top-7 h-[56px] w-[56px] rounded-full object-cover ring-[3px] ring-[#2a0c35]"
-              />
-            ) : (
-              <div className="absolute -top-7 flex h-[56px] w-[56px] items-center justify-center rounded-full bg-zinc-800 text-[16px] font-semibold text-zinc-200 ring-[3px] ring-[#2a0c35]">
-                {profile.name.slice(0, 1)}
-              </div>
-            )}
-            <div className="text-[14px] font-semibold leading-tight text-white">{profile.name}</div>
-            <div className="text-[10.5px] text-fuchsia-200/70">{item.handle}</div>
-            <div className="mt-2 inline-flex items-center gap-1.5 rounded-full bg-white/10 px-2.5 py-0.5 text-[9.5px] text-fuchsia-100">
-              <img src={pubUrl('/tooltips/kyodo/calendar.svg')} alt="" className="h-2.5 w-2.5 opacity-80" />
-              <span>{item.kyodoPreview?.memberSince}</span>
-            </div>
-          </div>
-        </div>
-      );
-    }
-
-    return (
-      <div className="font-inter relative flex h-full w-full flex-col overflow-hidden rounded-[26px] bg-white text-[#111] shadow-xl ring-2 ring-fuchsia-300/50">
-        <div className="relative h-[74px] w-full shrink-0 overflow-hidden bg-fuchsia-50">
-          {isDemo ? (
-            <img src={pubUrl('/tooltips/discord/banner.webp')} alt="" draggable={false} className="h-full w-full object-cover" />
-          ) : (
-            <div className="h-full w-full bg-gradient-to-r from-zinc-100 to-zinc-200" />
-          )}
-        </div>
-        <div className="relative flex-1 px-3.5 pb-3 pt-6">
-          <div className="absolute -top-7 left-3 h-[54px] w-[54px]">
-            {isDemo ? (
-              <>
-                <img
-                  src={pubUrl('/tooltips/discord/avatar.webp')}
-                  alt={profile.name}
-                  draggable={false}
-                  className="h-full w-full rounded-full object-cover ring-[3px] ring-white"
-                />
-                <img
-                  src={pubUrl('/tooltips/discord/decoration.png')}
-                  alt=""
-                  draggable={false}
-                  className="pointer-events-none absolute -inset-1.5 h-[66px] w-[66px] object-contain"
-                />
-              </>
-            ) : (
-              <div className="flex h-full w-full items-center justify-center rounded-full bg-zinc-200 text-[16px] font-bold text-zinc-600 ring-[3px] ring-white">
-                {profile.name.slice(0, 1)}
-              </div>
-            )}
-            <span className="absolute bottom-0 right-0 h-3 w-3 rounded-full bg-[#f23f43] ring-2 ring-white" />
-          </div>
-
-          {isDemo && (
-            <div className="absolute right-3 top-1.5 flex items-center gap-1">
-              <img src={pubUrl('/tooltips/discord/badge-nitro.png')} alt="" className="h-3.5 w-3.5 object-contain" />
-              <img src={pubUrl('/tooltips/discord/badge-boost.png')} alt="" className="h-3.5 w-3.5 object-contain" />
-            </div>
-          )}
-
-          <div className="mt-1 flex items-center gap-1.5">
-            <span className="text-[14px] font-bold text-[#111]">{profile.name}</span>
-            {isDemo && <img src={pubUrl('/tooltips/discord/status-emoji.webp')} alt="" className="h-3.5 w-3.5 object-contain" />}
-          </div>
-          <div className="text-[10.5px] text-zinc-500">
-            {item.handle} · {item.discordPreview?.pronouns}
-          </div>
-          <div className="mt-1.5 flex items-center gap-1.5 rounded-lg border border-zinc-200/80 bg-zinc-50 px-2 py-1 text-[9.5px] text-zinc-700">
-            {isDemo && <img src={pubUrl('/tooltips/discord/bio-emoji.webp')} alt="" className="h-3.5 w-3.5 shrink-0 object-contain" />}
-            <span className="truncate">{item.discordPreview?.status}</span>
-            <img src={pubUrl('/tooltips/discord/x-icon.png')} alt="" className="ml-auto h-3 w-3 shrink-0 opacity-70" />
-          </div>
-        </div>
-      </div>
-    );
-  };
+  const isCopyPill = activeSocial.id === 'discord' || !activeSocial.href;
 
   return (
     <motion.div
@@ -608,12 +1301,10 @@ const SocialsPopover: React.FC<{
         pointerEvents: shown ? 'auto' : 'none',
       }}
       onMouseEnter={() => {
-        setPopoverHovered(true);
         pointerOnTooltip(true);
         pointTooltip('socials');
       }}
       onMouseLeave={() => {
-        setPopoverHovered(false);
         pointerOnTooltip(false);
         leaveTooltip();
       }}
@@ -637,279 +1328,114 @@ const SocialsPopover: React.FC<{
         className="pointer-events-none absolute -z-10"
       />
 
+      <motion.div
+        aria-hidden="true"
+        className="teki-popover-shadow pointer-events-none absolute bottom-0 left-0 right-0 top-[9px] rounded-[40px]"
+        style={pulledStyle}
+      />
+
       <div ref={blurRef} className="will-change-transform">
         <div className="will-change-transform">
-          <div className="flex justify-end pr-[66px]">
-            <svg width="17" height="10" viewBox="0 0 17 9.09361" fill="#191919" className="-mb-[1px]">
-              <path d={CARET_PATH} />
-            </svg>
-          </div>
-
-          <div ref={panelStretchRef} className="teki-popover-shadow relative h-[300px] w-[400px] rounded-[40px] will-change-transform">
-            <div style={{ clipPath: SOCIALS_CLIP }} className="relative h-[300px] w-[400px] bg-[#191919] text-white">
-              <div className="absolute inset-x-0 top-[28px] z-20 flex h-[44px] items-center justify-center px-6">
-                <AnimatePresence mode="wait">
-                  {copied ? (
-                    <motion.button
-                      key="copied"
-                      initial={{ scale: 0.86, opacity: 0, filter: 'blur(3px)' }}
-                      animate={{ scale: 1, opacity: 1, filter: 'blur(0px)' }}
-                      exit={{ scale: 0.92, opacity: 0 }}
-                      transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
-                      style={{ fontVariationSettings: '"wdth" 100, "opsz" 30' }}
-                      className="font-gt flex h-[42px] items-center gap-2 rounded-full bg-[#00aeff] px-7 text-[18.5px] font-medium text-white"
-                    >
-                      <span>Copied</span>
-                      <span className="flex h-5 w-5 items-center justify-center rounded-full bg-white text-[#00aeff]">
-                        <Check className="h-3 w-3 stroke-[3.2]" />
-                      </span>
-                    </motion.button>
-                  ) : isDragging ? (
-                    <motion.div
-                      key="ruler"
-                      initial={{ opacity: 0, filter: 'blur(4px)' }}
-                      animate={{ opacity: 1, filter: 'blur(0px)' }}
-                      exit={{ opacity: 0, filter: 'blur(4px)' }}
-                      transition={{ duration: 0.16 }}
-                      style={{
-                        maskImage: 'linear-gradient(to right, transparent 0%, black 18%, black 82%, transparent 100%)',
-                        WebkitMaskImage: 'linear-gradient(to right, transparent 0%, black 18%, black 82%, transparent 100%)',
-                      }}
-                      className="relative flex h-[42px] w-[310px] items-center justify-center overflow-hidden rounded-full bg-[#242424]"
-                    >
-                      <div ref={rulerTrackRef} className="flex items-center will-change-transform">
-                        {socials.map((s, i) => (
-                          <React.Fragment key={s.id}>
-                            <div
-                              className={`flex w-[32px] shrink-0 items-center justify-center transition-transform ${
-                                i === modWrap(frontIndex, nCards) ? 'scale-125 text-white' : 'scale-95 text-zinc-500'
-                              }`}
-                            >
-                              <PlatformIcon id={s.id} className="h-[17px] w-[17px]" />
-                            </div>
-                            {i < socials.length - 1 && (
-                              <div className="flex w-[54px] shrink-0 items-center justify-evenly opacity-45">
-                                {[0, 1, 2, 3, 4].map((tk) => (
-                                  <span key={tk} className={`w-[1.5px] rounded-full bg-zinc-300 ${tk === 2 ? 'h-3.5' : 'h-2'}`} />
-                                ))}
-                              </div>
-                            )}
-                          </React.Fragment>
-                        ))}
-                      </div>
-                    </motion.div>
-                  ) : activeSocial.id === 'discord' || !activeSocial.href ? (
-                    <motion.button
-                      key={`pill-${activeSocial.id}`}
-                      initial={{ opacity: 0, filter: 'blur(4px)' }}
-                      animate={{ opacity: 1, filter: 'blur(0px)' }}
-                      exit={{ opacity: 0, filter: 'blur(4px)' }}
-                      transition={{ duration: 0.22, ease: [0.19, 1, 0.22, 1] }}
-                      onMouseEnter={() => setPillHovered(true)}
-                      onMouseLeave={() => setPillHovered(false)}
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleCopy();
-                      }}
-                      style={{ fontVariationSettings: '"wdth" 100, "opsz" 30' }}
-                      className="font-gt flex h-[42px] items-center gap-2 rounded-[46px] bg-[#242424] px-[25px] text-[18.5px] font-medium tracking-[-0.015em] text-white transition-colors hover:bg-[#2E2E30]"
-                    >
-                      <PlatformIcon id={activeSocial.id} className="h-[18px] w-[18px] text-white" />
-                      <span>
-                        <span className="text-[#6d6d6d]">
-                          {activeSocial.displayUrl.includes('/') ? activeSocial.displayUrl.split('/')[0] + '/' : ''}
-                        </span>
-                        <span>
-                          {activeSocial.displayUrl.includes('/') ? activeSocial.displayUrl.split('/')[1] : activeSocial.displayUrl}
-                        </span>
-                      </span>
-                      <motion.span
-                        animate={{ width: pillHovered ? 20 : 0, opacity: pillHovered ? 1 : 0 }}
-                        transition={{ duration: 0.3, ease: [0.19, 1, 0.22, 1] }}
-                        className="inline-flex items-center overflow-hidden text-[#6d6d6d]"
-                      >
-                        <Copy className="h-4 w-4 shrink-0" />
-                      </motion.span>
-                    </motion.button>
-                  ) : (
-                    <motion.a
-                      key={`pill-${activeSocial.id}`}
-                      href={activeSocial.href}
-                      target={activeSocial.id === 'email' ? undefined : '_blank'}
-                      rel={activeSocial.id === 'email' ? undefined : 'noopener noreferrer'}
-                      initial={{ opacity: 0, filter: 'blur(4px)' }}
-                      animate={{ opacity: 1, filter: 'blur(0px)' }}
-                      exit={{ opacity: 0, filter: 'blur(4px)' }}
-                      transition={{ duration: 0.22, ease: [0.19, 1, 0.22, 1] }}
-                      onMouseEnter={() => setPillHovered(true)}
-                      onMouseLeave={() => setPillHovered(false)}
-                      onPointerDown={(e) => e.stopPropagation()}
-                      style={{ fontVariationSettings: '"wdth" 100, "opsz" 30' }}
-                      className="font-gt flex h-[42px] items-center gap-2 rounded-[46px] bg-[#242424] px-[25px] text-[18.5px] font-medium tracking-[-0.015em] text-white transition-colors hover:bg-[#2E2E30]"
-                    >
-                      <PlatformIcon id={activeSocial.id} className="h-[18px] w-[18px] text-white" />
-                      <span>
-                        {activeSocial.id === 'email' ? (
-                          <>
-                            <span className="text-[#6d6d6d]">mailto:</span>
-                            <span>{activeSocial.displayUrl}</span>
-                          </>
-                        ) : (
-                          <>
-                            <span className="text-[#6d6d6d]">
-                              {activeSocial.displayUrl.includes('/') ? activeSocial.displayUrl.split('/')[0] + '/' : ''}
-                            </span>
-                            <span>
-                              {activeSocial.displayUrl.includes('/') ? activeSocial.displayUrl.split('/')[1] : activeSocial.displayUrl}
-                            </span>
-                          </>
-                        )}
-                      </span>
-                      <motion.span
-                        animate={{ width: pillHovered ? 20 : 0, opacity: pillHovered ? 1 : 0 }}
-                        transition={{ duration: 0.3, ease: [0.19, 1, 0.22, 1] }}
-                        className="inline-flex items-center overflow-hidden text-[#6d6d6d]"
-                      >
-                        <ArrowUpRight className="h-4 w-4 shrink-0" />
-                      </motion.span>
-                    </motion.a>
-                  )}
-                </AnimatePresence>
-              </div>
-
-              <div
-                ref={deckWrapRef}
-                onPointerDown={(e) => {
-                  if (e.button !== 0) return;
-                  const p = physRef.current;
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  p.mode = 'drag';
-                  p.startX = e.clientX;
-                  p.startY = e.clientY;
-                  p.fromU = p.u;
-                  p.goal = p.u;
-                  p.leftBound = rect.left;
-                  p.rightBound = rect.right;
-                  p.moved = false;
-                  p.trail = [{ x: e.clientX, time: e.timeStamp }];
-                  setIsDragging(true);
-                  grabTooltip(true);
-                  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-                }}
-                onPointerMove={(e) => {
-                  const p = physRef.current;
-                  if (p.mode !== 'drag') return;
-                  if (!p.moved && Math.hypot(e.clientX - p.startX, e.clientY - p.startY) > 4) {
-                    p.moved = true;
-                  }
-                  p.goal = p.fromU - (e.clientX - p.startX) / (140 * TOOLTIP_SCALE);
-                  p.stretchY = rubberBand((e.clientY - p.startY) / TOOLTIP_SCALE, 40, 0.55);
-                  const clampedX = Math.min(Math.max(e.clientX, p.leftBound), p.rightBound);
-                  const overX = e.clientX - clampedX;
-                  p.pullX = overX !== 0 ? rubberBand(overX / TOOLTIP_SCALE, 14, 0.12) : 0;
-
-                  p.trail.push({ x: e.clientX, time: e.timeStamp });
-                  while (p.trail.length > 2 && e.timeStamp - p.trail[0].time > 80) {
-                    p.trail.shift();
-                  }
-                }}
-                onPointerUp={(e) => {
-                  const p = physRef.current;
-                  if (p.mode !== 'drag') return;
-                  setIsDragging(false);
-                  grabTooltip(false, { x: e.clientX, y: e.clientY });
-                  try {
-                    (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
-                  } catch {
-                    /* ignore */
-                  }
-                  const first = p.trail[0];
-                  const last = p.trail[p.trail.length - 1];
-                  const stale = !first || !last || e.timeStamp - last.time > 45;
-                  const spanSec = first && last ? Math.max((last.time - first.time) / 1000, 0.001) : 1;
-                  const rawVel = stale ? 0 : -((last.x - first.x) / (140 * TOOLTIP_SCALE)) / spanSec;
-                  const vCand = Math.abs(rawVel) > 0.15 ? rawVel : stale ? 0 : p.v;
-                  const clampedVel = Math.tanh(vCand / 14) * 14;
-                  const cur = p.u;
-                  const curRound = Math.round(cur);
-                  let target = Math.round(cur + clampedVel * 0.25);
-                  if (target === curRound && Math.abs(clampedVel) > 0.75) {
-                    target = curRound + Math.sign(clampedVel);
-                  }
-                  target = Math.max(curRound - 4, Math.min(curRound + 4, target));
-                  p.goal = target;
-                  p.v = clampedVel;
-                  p.mode = 'glide';
-                }}
-                onPointerCancel={(e) => {
-                  const p = physRef.current;
-                  if (p.mode !== 'drag') return;
-                  setIsDragging(false);
-                  grabTooltip(false, { x: e.clientX, y: e.clientY });
-                  p.goal = Math.round(p.u);
-                  p.mode = 'glide';
-                }}
-                style={{ perspective: '2400px', perspectiveOrigin: '50% 86px' }}
-                className={`absolute inset-x-0 bottom-0 top-[100px] touch-none select-none overflow-hidden will-change-transform ${
-                  isDragging ? 'cursor-grabbing' : 'cursor-grab'
-                }`}
-              >
-                {DECK_OFFSETS.map((off, slot) => (
-                  <div
-                    key={`shadow-${slot}`}
-                    ref={(el) => {
-                      shadowRefs.current[slot] = el;
-                    }}
-                    style={{
-                      borderRadius: '28px',
-                      boxShadow: '0px 34px 79px 39px #191919',
-                      zIndex: Math.round((3.5 - Math.abs(off)) * 100),
-                    }}
-                    className="pointer-events-none absolute bottom-0 left-1/2 top-0 -ml-[137.5px] w-[275px] will-change-transform"
-                  />
-                ))}
-
-                {DECK_OFFSETS.map((off, slot) => {
-                  const at = frontIndex + off;
-                  const item = socials[modWrap(at, nCards)];
-                  return (
-                    <div
-                      key={`slot-${modWrap(at, DECK_OFFSETS.length)}`}
-                      ref={(el) => {
-                        cardRefs.current[slot] = el;
-                      }}
-                      onClick={() => {
-                        const p = physRef.current;
-                        if (p.moved || off === 0) return;
-                        p.mode = 'glide';
-                        p.goal = p.front + off;
-                        soundEngine.playTap();
-                      }}
-                      style={{ transformStyle: 'preserve-3d' }}
-                      className="absolute bottom-0 left-1/2 top-0 -ml-[137.5px] w-[275px] select-none will-change-transform"
-                    >
-                      <div
-                        ref={(el) => {
-                          blurCardRefs.current[slot] = el;
-                        }}
-                        className="relative h-full w-full overflow-hidden rounded-[28px]"
-                      >
-                        {renderCard(item)}
-                        <div
-                          ref={(el) => {
-                            shadeRefs.current[slot] = el;
-                          }}
-                          style={{ background: '#191919', opacity: 0 }}
-                          className="pointer-events-none absolute inset-0 rounded-[28px]"
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+          <motion.div className="flex flex-col" style={pulledStyle}>
+            <div className="flex justify-end pr-[66px]">
+              <svg width="17" height="10" viewBox="0 0 17 9.09361" fill="#191919" className="-mb-[1px]">
+                <path d={CARET_PATH} />
+              </svg>
             </div>
-          </div>
+
+            <div
+              ref={panelRef}
+              style={{ clipPath: SOCIALS_CLIP }}
+              className="relative h-[300px] w-[400px] overflow-hidden bg-[#191919] text-white"
+            >
+              <SocialDeck
+                socials={socials}
+                profileName={profile.name}
+                step={step}
+                shown={shown}
+                go={go}
+                sideMV={sideMV}
+                turnedMV={turnedMV}
+                onScrubbingChange={setScrubbing}
+              />
+
+              {/* Permanently mounted URL/Copy pill (`t1`) — expands smoothly to 296px during fast-scrub ticker! */}
+              <motion.div
+                style={{
+                  width: pillWidth,
+                  backgroundColor: pillBg,
+                  pointerEvents: tickerActive ? 'none' : 'auto',
+                  fontVariationSettings: '"wdth" 100, "opsz" 30',
+                  contain: 'layout style',
+                }}
+                onMouseEnter={() => setPillHovered(true)}
+                onMouseLeave={() => setPillHovered(false)}
+                onPointerDown={(e) => e.stopPropagation()}
+                className="font-gt absolute left-1/2 top-[28px] z-20 flex h-[42px] -translate-x-1/2 items-center justify-center overflow-hidden whitespace-nowrap rounded-[46px] text-[18.5px] font-medium tracking-[-0.015em] text-white"
+              >
+                <motion.div
+                  ref={pillContentRef}
+                  style={{ opacity: pillOpacity, y: pillY, filter: pillFilter }}
+                  className="flex shrink-0 items-center gap-2 px-[25px]"
+                >
+                  <PlatformIcon id={activeSocial.id} className="h-[18px] w-[18px] shrink-0 text-white" />
+                  <span>
+                    {displayParts.lead && <span className="text-[#6d6d6d]">{displayParts.lead}</span>}
+                    <span>{displayParts.tail}</span>
+                  </span>
+                  <motion.span
+                    animate={{ width: pillHovered && !tickerActive ? 20 : 0, opacity: pillHovered && !tickerActive ? 1 : 0 }}
+                    transition={{ duration: 0.3, ease: [0.19, 1, 0.22, 1] }}
+                    className="inline-flex items-center overflow-hidden text-[#6d6d6d]"
+                  >
+                    {isCopyPill ? <Copy className="h-4 w-4 shrink-0" /> : <ArrowUpRight className="h-4 w-4 shrink-0" />}
+                  </motion.span>
+                </motion.div>
+
+                <motion.div
+                  aria-hidden="true"
+                  style={{ opacity: copiedOpacity, y: copiedY }}
+                  className="pointer-events-none absolute inset-0 flex items-center justify-center text-white"
+                >
+                  <div ref={copiedContentRef} className="flex shrink-0 items-center gap-2 px-[25px]">
+                    <span>Copied</span>
+                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-white text-[#00aeff]">
+                      <Check className="h-3 w-3 stroke-[3.2]" />
+                    </span>
+                  </div>
+                </motion.div>
+
+                {isCopyPill ? (
+                  <button
+                    type="button"
+                    aria-label={`Copy ${activeSocial.copyText}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleCopy();
+                    }}
+                    className="absolute inset-0 cursor-pointer rounded-[inherit] outline-none"
+                  />
+                ) : (
+                  <a
+                    href={activeSocial.href}
+                    target={activeSocial.id === 'email' ? undefined : '_blank'}
+                    rel={activeSocial.id === 'email' ? undefined : 'noopener noreferrer'}
+                    aria-label={activeSocial.displayUrl}
+                    className="absolute inset-0 cursor-pointer rounded-[inherit] outline-none"
+                  />
+                )}
+              </motion.div>
+
+              <SocialsScrubTicker
+                socials={socials}
+                step={step}
+                turnedMV={turnedMV}
+                tickerMV={tickerMV}
+                copyingMV={copyingMV}
+                visible={tickerActive}
+              />
+            </div>
+          </motion.div>
         </div>
       </div>
     </motion.div>
